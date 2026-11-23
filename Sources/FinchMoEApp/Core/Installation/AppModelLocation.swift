@@ -2,12 +2,14 @@ import Foundation
 
 /// Where an app bundle (as opposed to a package checkout) keeps its models.
 enum AppModelStorage: Equatable {
-    /// The historical app-owned location inside Application Support. Not
-    /// visible in the iOS Files app.
+    /// The machine-local shared Finch folder under Application Support
+    /// (`~/Library/Application Support/finch`). This is never synced to
+    /// iCloud, and every unsandboxed Finch app on the Mac resolves the same
+    /// path, so a model downloaded once is visible to all of them.
     case applicationSupport
-    /// The app's Documents directory, exposed to the Files app when
-    /// `UIFileSharingEnabled` is set. Used on iOS so downloaded models can be
-    /// found and selected by other tools.
+    /// The app's Documents directory (`Documents/finch`), exposed to the Files
+    /// app when `UIFileSharingEnabled` is set. Used on iOS, where a sandboxed
+    /// app has no shared, user-visible machine folder.
     case documents
 
     static var `default`: AppModelStorage {
@@ -34,7 +36,8 @@ enum AppModelLocation {
     }
 
     /// `<Application Support>` (not created), with the same home-directory
-    /// fallback this code has always used.
+    /// fallback this code has always used. This is machine-local storage; it
+    /// never syncs to iCloud.
     static func applicationSupportURL() -> URL {
         let fileManager = FileManager.default
         return (try? fileManager.url(
@@ -69,32 +72,16 @@ enum AppModelLocation {
             fileExists: fileManager.fileExists(atPath:))
     }
 
-    /// The app-owned models directory, used when no package checkout exists
-    /// (an `.app` bundle — notably iOS). Nothing is created here; the
-    /// installers create their destination's parents on demand.
-    static func appModelsRootURL(
-        storage: AppModelStorage = .default,
-        documentsURL: URL = AppModelLocation.documentsURL(),
-        applicationSupportURL: URL = AppModelLocation.applicationSupportURL()
-    ) -> URL {
-        switch storage {
-        case .documents:
-            return documentsURL.appendingPathComponent("Models", isDirectory: true)
-        case .applicationSupport:
-            return applicationSupportURL
-                .appendingPathComponent("FinchMoE", isDirectory: true)
-                .appendingPathComponent("Models", isDirectory: true)
-        }
-    }
-
-    /// Where a row installs and starts from when there is no checkout.
+    /// The shared Finch models directory:
+    ///   macOS: `~/Library/Application Support/finch`
+    ///   iOS:   `<Documents>/finch`
     ///
-    /// In Application Support, Gemma keeps its historical legacy path so
-    /// downloads made before the app-owned rows existed are not moved. In
-    /// Documents (iOS) every row lives under `Models/`, including Gemma, so the
-    /// Files app exposes one clear folder.
-    static func appInstallURL(
-        for choice: AppModelChoice,
+    /// Every model installs directly inside it, so it is obvious which files
+    /// are FinchMoE weights and every app in the family can reuse them. The
+    /// macOS folder is machine-local and never consumes iCloud space. Nothing
+    /// is created here; the installers create their destination's parents on
+    /// demand, and the apps call `prepareAppModelStorage()` at launch.
+    static func appModelsRootURL(
         storage: AppModelStorage = .default,
         documentsURL: URL = AppModelLocation.documentsURL(),
         applicationSupportURL: URL = AppModelLocation.applicationSupportURL()
@@ -102,23 +89,33 @@ enum AppModelLocation {
         let base: URL
         switch storage {
         case .documents:
-            base = appModelsRootURL(storage: storage,
-                                    documentsURL: documentsURL,
-                                    applicationSupportURL: applicationSupportURL)
+            base = documentsURL
         case .applicationSupport:
-            base = choice == .gemma4
-                ? applicationSupportURL.appendingPathComponent("FinchMoE",
-                                                               isDirectory: true)
-                : appModelsRootURL(storage: storage,
-                                   documentsURL: documentsURL,
-                                   applicationSupportURL: applicationSupportURL)
+            base = applicationSupportURL
         }
-        return base.appendingPathComponent(choice.installName, isDirectory: true)
+        return base.appendingPathComponent("finch", isDirectory: true)
+    }
+
+    /// Where a row installs and starts from when there is no checkout.
+    ///
+    /// Every row, Gemma included, lives directly under the shared Finch folder
+    /// rather than in a nested app-specific directory. The installers write
+    /// there; the app scan looks there first.
+    static func appInstallURL(
+        for choice: AppModelChoice,
+        storage: AppModelStorage = .default,
+        documentsURL: URL = AppModelLocation.documentsURL(),
+        applicationSupportURL: URL = AppModelLocation.applicationSupportURL()
+    ) -> URL {
+        appModelsRootURL(storage: storage,
+                         documentsURL: documentsURL,
+                         applicationSupportURL: applicationSupportURL)
+            .appendingPathComponent(choice.installName, isDirectory: true)
             .standardizedFileURL
     }
 
     /// One resolver for both worlds: a checkout keeps the historical row paths,
-    /// an app bundle gets the app-owned destination.
+    /// an app bundle gets the shared Finch destination.
     static func installURL(
         for choice: AppModelChoice,
         packageRoot: URL?,
@@ -162,8 +159,8 @@ enum AppModelLocation {
     /// The app's default model inside a package checkout: a repack-made Qwen
     /// install under `models/` when present, else the Gemma target under
     /// `scratch/` (which is also the in-app download destination when nothing
-    /// is installed yet). Outside a checkout the Application Support Gemma
-    /// target above remains the fallback.
+    /// is installed yet). Outside a checkout the shared Finch folder above
+    /// remains the fallback.
     ///
     /// Order matters, and the 3.6 *family* stays first: 3.8 is a 125B,
     /// 512-expert model that needs far more memory than 3.6 to run, so a
@@ -240,10 +237,11 @@ enum AppModelLocation {
     static let defaultChoice: AppModelChoice = .qwen3_6_3bit
 
     /// The app-owned equivalent of `preferredInstallURL`: outside a checkout,
-    /// launch preference is re-derived by scanning the app's Models directory
-    /// in the same order. With nothing installed, a legacy Gemma install is
-    /// still honoured; otherwise the destination is the default row, so a first
-    /// launch offers Qwen 3.6 3-bit rather than Gemma.
+    /// launch preference is re-derived by scanning the shared Finch folder in
+    /// the same order. Legacy app-owned directories are scanned afterwards so
+    /// a failed migration does not hide an install that is still usable. With
+    /// nothing installed, the destination is the default row, so a first launch
+    /// offers Qwen 3.6 3-bit rather than Gemma.
     private static func preferredAppInstallURL(storage: AppModelStorage,
                                                documentsURL: URL,
                                                applicationSupportURL: URL,
@@ -257,6 +255,17 @@ enum AppModelLocation {
                 return candidate.standardizedFileURL
             }
         }
+        for legacyModels in legacyModelsRoots(storage: storage,
+                                              documentsURL: documentsURL,
+                                              applicationSupportURL: applicationSupportURL) {
+            for name in preferredInstallNames {
+                let candidate = legacyModels.appendingPathComponent(name,
+                                                                    isDirectory: true)
+                if fileExists(candidate.appendingPathComponent("manifest.json").path) {
+                    return candidate.standardizedFileURL
+                }
+            }
+        }
         let gemma = appInstallURL(for: .gemma4,
                                   storage: storage,
                                   documentsURL: documentsURL,
@@ -264,10 +273,33 @@ enum AppModelLocation {
         if fileExists(gemma.appendingPathComponent("manifest.json").path) {
             return gemma
         }
+        // The legacy app-owned Gemma target lived one level above Models.
+        let legacyGemma = applicationSupportURL
+            .appendingPathComponent("FinchMoE", isDirectory: true)
+            .appendingPathComponent(AppModelChoice.gemma4.installName,
+                                    isDirectory: true)
+        if fileExists(legacyGemma.appendingPathComponent("manifest.json").path) {
+            return legacyGemma.standardizedFileURL
+        }
         return appInstallURL(for: defaultChoice,
                              storage: storage,
                              documentsURL: documentsURL,
                              applicationSupportURL: applicationSupportURL)
+    }
+
+    /// Directories used by app-owned installs before the shared Finch folder.
+    /// They remain valid read-only fallbacks after a migration that could not
+    /// move a directory (for example, one on a different volume).
+    private static func legacyModelsRoots(storage: AppModelStorage,
+                                          documentsURL: URL,
+                                          applicationSupportURL: URL) -> [URL] {
+        var roots = [applicationSupportURL
+            .appendingPathComponent("FinchMoE", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)]
+        if storage == .documents {
+            roots.append(documentsURL.appendingPathComponent("Models", isDirectory: true))
+        }
+        return roots
     }
 
     /// The descriptor a launch destination should start from when it holds no
@@ -295,53 +327,46 @@ enum AppModelLocation {
         return defaultChoice.descriptor
     }
 
-    /// Prepares the Files-visible model directory and moves app-owned installs
-    /// that predate it out of Application Support.
+    /// Creates the shared Finch model folder and moves app-owned installs that
+    /// predate it:
+    ///   - macOS: `Application Support/FinchMoE/Models` and the legacy
+    ///     `FinchMoE/gemma4.finch` target move to
+    ///     `Application Support/finch`.
+    ///   - iOS: `Documents/Models` (plus any Application Support leftovers)
+    ///     move to `Documents/finch`.
     ///
-    /// The move is a rename inside the app's container, so it is immediate even
-    /// for a 100 GB install. It never overwrites a destination that already
-    /// exists; a failed move leaves the old copy in place rather than losing
-    /// bytes. Idempotent, so the app can call it on every launch.
+    /// All of these are machine-local app containers, so the macOS move never
+    /// pulls weights into iCloud. The move is a rename when source and
+    /// destination share a volume, so it is immediate even for a 100 GB
+    /// install. It never overwrites a destination that already exists; a
+    /// failed move leaves the old copy in place rather than losing bytes.
+    /// Idempotent, so the app can call it on every launch.
     static func prepareAppModelStorage(
         storage: AppModelStorage = .default,
         documentsURL: URL = AppModelLocation.documentsURL(),
         applicationSupportURL: URL = AppModelLocation.applicationSupportURL(),
         fileManager: FileManager = .default
     ) {
-        guard storage == .documents else { return }
         let models = appModelsRootURL(storage: storage,
                                       documentsURL: documentsURL,
                                       applicationSupportURL: applicationSupportURL)
         try? fileManager.createDirectory(at: models, withIntermediateDirectories: true)
         excludeFromBackup(models)
 
-        // Qwen installs: the whole Models directory, including any .partial
-        // download and .resume.json checkpoints beside the model directories.
-        let legacyRoot = applicationSupportURL
-            .appendingPathComponent("FinchMoE", isDirectory: true)
-        let legacyModels = legacyRoot.appendingPathComponent("Models", isDirectory: true)
-        if fileManager.fileExists(atPath: legacyModels.path) {
-            let children = (try? fileManager.contentsOfDirectory(
-                at: legacyModels, includingPropertiesForKeys: nil)) ?? []
-            for child in children {
-                let destination = models.appendingPathComponent(child.lastPathComponent)
-                if moveIfAbsent(from: child, to: destination, fileManager: fileManager) {
-                    // The receipt records the physical directory it was made
-                    // for, and this move changes that directory. Rewrite it
-                    // in place: moving within the app's own container cannot
-                    // change the bytes, and leaving the old path would make
-                    // the probe report a perfectly good install as partial.
-                    rewriteReceiptPath(in: destination)
-                }
-            }
-            if let remaining = try? fileManager.contentsOfDirectory(
-                atPath: legacyModels.path), remaining.isEmpty {
-                try? fileManager.removeItem(at: legacyModels)
-            }
+        // Qwen installs: each legacy Models directory's entire contents,
+        // including any .partial download and .resume.json checkpoints beside
+        // the model directories.
+        for legacyModels in legacyModelsRoots(storage: storage,
+                                              documentsURL: documentsURL,
+                                              applicationSupportURL: applicationSupportURL)
+        where legacyModels.standardizedFileURL != models.standardizedFileURL {
+            migrateContents(of: legacyModels, to: models, fileManager: fileManager)
         }
 
         // The legacy app-owned Gemma target lived one level above Models, with
         // its checkpoint, partial payload and settings beside it.
+        let legacyRoot = applicationSupportURL
+            .appendingPathComponent("FinchMoE", isDirectory: true)
         let gemmaName = AppModelChoice.gemma4.installName
         let gemmaDestination = models.appendingPathComponent(gemmaName, isDirectory: true)
         if moveIfAbsent(from: legacyRoot.appendingPathComponent(gemmaName, isDirectory: true),
@@ -358,6 +383,29 @@ enum AppModelLocation {
         moveIfAbsent(from: legacyRoot.appendingPathComponent(MacAppSettings.fileName),
                      to: models.appendingPathComponent(MacAppSettings.fileName),
                      fileManager: fileManager)
+    }
+
+    private static func migrateContents(of legacyModels: URL,
+                                        to models: URL,
+                                        fileManager: FileManager) {
+        guard fileManager.fileExists(atPath: legacyModels.path) else { return }
+        let children = (try? fileManager.contentsOfDirectory(
+            at: legacyModels, includingPropertiesForKeys: nil)) ?? []
+        for child in children {
+            let destination = models.appendingPathComponent(child.lastPathComponent)
+            if moveIfAbsent(from: child, to: destination, fileManager: fileManager) {
+                // The receipt records the physical directory it was made for,
+                // and this move changes that directory. Rewrite it in place:
+                // moving within the app's own storage cannot change the bytes,
+                // and leaving the old path would make the probe report a
+                // perfectly good install as partial.
+                rewriteReceiptPath(in: destination)
+            }
+        }
+        if let remaining = try? fileManager.contentsOfDirectory(
+            atPath: legacyModels.path), remaining.isEmpty {
+            try? fileManager.removeItem(at: legacyModels)
+        }
     }
 
     @discardableResult

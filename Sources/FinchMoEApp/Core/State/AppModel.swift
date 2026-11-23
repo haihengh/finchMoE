@@ -115,17 +115,20 @@ public final class AppModel {
     private let installETAOrigin: SuspendingClock.Instant
     private var installETAEstimator = DownloadETAEstimator()
 
+    /// Creates the shared Finch model folder and migrates app-owned installs
+    /// that predate it. Call once from the app's entry point, before creating
+    /// the first `AppModel`; this stays out of `init` so unit tests that build
+    /// an `AppModel()` never touch the developer's real model folders.
+    public static func prepareModelStorage() {
+        AppModelLocation.prepareAppModelStorage()
+    }
+
     public init(modelDirectory: URL? = nil,
                 client: any AppInferenceClient = RealInferenceClient(),
                 installer: (any AppModelInstallerClient)? = nil,
                 memorySampler: AppMemorySampler = AppMemorySampler(),
                 settingsPersistenceEnabled: Bool = false,
                 chatStore: ChatSessionFileStore? = nil) {
-        #if canImport(UIKit)
-        // iOS keeps app-owned models in Documents so the Files app can see
-        // them; move installs made before that change before resolving paths.
-        AppModelLocation.prepareAppModelStorage()
-        #endif
         let directory = (modelDirectory ?? AppModelLocation.defaultURL()).standardizedFileURL
         // The descriptor must key off the directory's checkpoint (Qwen or
         // Gemma), because it drives the probe, the install UI, and the

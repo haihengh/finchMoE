@@ -37,6 +37,7 @@ struct FinchMoEMacApp: App {
         #if DEBUG
         SnapshotHarness.runIfRequested()
         #endif
+        AppModel.prepareModelStorage()
         _model = State(initialValue: AppModel(
             client: DecodeServiceInferenceClient(),
             settingsPersistenceEnabled: true,
