@@ -9,6 +9,7 @@ let package = Package(
     ],
     products: [
         .library(name: "FinchMoE", targets: ["FinchMoE"]),
+        .library(name: "FinchMoEAppCore", targets: ["FinchMoEAppCore"]),
         .executable(name: "FinchMoERepack", targets: ["FinchMoERepack"]),
         .executable(name: "FinchMoECLI", targets: ["FinchMoECLI"]),
         .executable(name: "FinchMoEMac", targets: ["FinchMoEMac"]),

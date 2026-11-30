@@ -283,7 +283,7 @@ import Testing
             applicationSupportURL: URL(fileURLWithPath: "/support"),
             fileExists: { _ in false })
         #expect(result.path
-                    == "/support/FinchMoE/Models/Qwen3.6-35B-A3B-3bit.finch")
+                    == "/support/finch/Qwen3.6-35B-A3B-3bit.finch")
     }
 
     // MARK: - App-owned destinations (no package checkout)
@@ -297,20 +297,20 @@ import Testing
             fileExists: files.contains)
     }
 
-    @Test func appInstallURLKeepsGemmaAtLegacySupportPath() {
+    @Test func appInstallURLPutsGemmaInTheSharedFinchFolder() {
         let url = AppModelLocation.appInstallURL(
             for: .gemma4,
             applicationSupportURL: URL(fileURLWithPath: "/support"))
-        #expect(url.path == "/support/FinchMoE/gemma4.finch")
+        #expect(url.path == "/support/finch/gemma4.finch")
     }
 
-    @Test func appInstallURLPlacesEveryQwenRowUnderModels() {
-        for choice in AppModelChoice.allCases where choice != .gemma4 {
+    @Test func appInstallURLPlacesEveryRowDirectlyUnderFinch() {
+        for choice in AppModelChoice.allCases {
             let url = AppModelLocation.appInstallURL(
                 for: choice,
                 applicationSupportURL: URL(fileURLWithPath: "/support"))
-            #expect(url.path == "/support/FinchMoE/Models/\(choice.installName)",
-                    "\(choice) installs outside the app models directory")
+            #expect(url.path == "/support/finch/\(choice.installName)",
+                    "\(choice) installs outside the shared finch directory")
         }
     }
 
@@ -331,7 +331,7 @@ import Testing
                     for: .qwen3_6_3bit,
                     packageRoot: nil,
                     applicationSupportURL: URL(fileURLWithPath: "/support")).path
-                == "/support/FinchMoE/Models/Qwen3.6-35B-A3B-3bit.finch")
+                == "/support/finch/Qwen3.6-35B-A3B-3bit.finch")
     }
 
     /// The app-side equivalent of the checkout scan must find every row's
@@ -339,10 +339,10 @@ import Testing
     @Test func standaloneAppScanFindsEveryQwenInstall() {
         for choice in AppModelChoice.allCases where choice != .gemma4 {
             let files: Set<String> = [
-                "/support/FinchMoE/Models/\(choice.installName)/manifest.json",
+                "/support/finch/\(choice.installName)/manifest.json",
             ]
             #expect(resolveStandalone(files).path
-                        == "/support/FinchMoE/Models/\(choice.installName)")
+                        == "/support/finch/\(choice.installName)")
         }
     }
 
@@ -351,36 +351,36 @@ import Testing
     /// derived from `AppModelChoice`.
     @Test func standaloneAppScanFindsTheRawBf16Qwen38Install() {
         let files: Set<String> = [
-            "/support/FinchMoE/Models/Qwen3.8-Flash-Next-125B.finch/manifest.json",
+            "/support/finch/Qwen3.8-Flash-Next-125B.finch/manifest.json",
         ]
         #expect(resolveStandalone(files).path
-                    == "/support/FinchMoE/Models/Qwen3.8-Flash-Next-125B.finch")
+                    == "/support/finch/Qwen3.8-Flash-Next-125B.finch")
     }
 
     @Test func standaloneAppScanUsesCheckoutPreferenceOrder() {
         // Family: 3.6 before every 3.8.
         let family: Set<String> = [
-            "/support/FinchMoE/Models/Qwen3.6-35B-A3B-4bit.finch/manifest.json",
-            "/support/FinchMoE/Models/Qwen3.8-Flash-Next-abliterated-ple4bit.finch/manifest.json",
+            "/support/finch/Qwen3.6-35B-A3B-4bit.finch/manifest.json",
+            "/support/finch/Qwen3.8-Flash-Next-abliterated-ple4bit.finch/manifest.json",
         ]
         #expect(resolveStandalone(family).path
-                    == "/support/FinchMoE/Models/Qwen3.6-35B-A3B-4bit.finch")
+                    == "/support/finch/Qwen3.6-35B-A3B-4bit.finch")
 
         // Abliterated before base within a family.
         let abliterated: Set<String> = [
-            "/support/FinchMoE/Models/Qwen3.6-35B-A3B-4bit.finch/manifest.json",
-            "/support/FinchMoE/Models/Qwen3.6-35B-A3B-abliterated-4bit.finch/manifest.json",
+            "/support/finch/Qwen3.6-35B-A3B-4bit.finch/manifest.json",
+            "/support/finch/Qwen3.6-35B-A3B-abliterated-4bit.finch/manifest.json",
         ]
         #expect(resolveStandalone(abliterated).path
-                    == "/support/FinchMoE/Models/Qwen3.6-35B-A3B-abliterated-4bit.finch")
+                    == "/support/finch/Qwen3.6-35B-A3B-abliterated-4bit.finch")
 
         // A narrower width never displaces the 4-bit sibling.
         let width: Set<String> = [
-            "/support/FinchMoE/Models/Qwen3.6-35B-A3B-4bit.finch/manifest.json",
-            "/support/FinchMoE/Models/Qwen3.6-35B-A3B-3bit.finch/manifest.json",
+            "/support/finch/Qwen3.6-35B-A3B-4bit.finch/manifest.json",
+            "/support/finch/Qwen3.6-35B-A3B-3bit.finch/manifest.json",
         ]
         #expect(resolveStandalone(width).path
-                    == "/support/FinchMoE/Models/Qwen3.6-35B-A3B-4bit.finch")
+                    == "/support/finch/Qwen3.6-35B-A3B-4bit.finch")
     }
 
     @Test func standaloneAppScanPrefersQwenOverGemma() {
@@ -395,7 +395,7 @@ import Testing
     @Test func standaloneAppScanIgnoresModelsDirectoryWithoutManifest() {
         let files: Set<String> = ["/support/FinchMoE/Models"]
         #expect(resolveStandalone(files).path
-                    == "/support/FinchMoE/Models/Qwen3.6-35B-A3B-3bit.finch")
+                    == "/support/finch/Qwen3.6-35B-A3B-3bit.finch")
     }
 
     /// Qwen 3.6 3-bit is the empty-case default, but an install made before
@@ -409,7 +409,7 @@ import Testing
     @Test func defaultDescriptorAppliesOnlyToTheAppOwnedDefaultDestination() {
         let support = URL(fileURLWithPath: "/support")
         let appDefault = URL(fileURLWithPath:
-            "/support/FinchMoE/Models/Qwen3.6-35B-A3B-3bit.finch")
+            "/support/finch/Qwen3.6-35B-A3B-3bit.finch")
 
         #expect(AppModelLocation.defaultDescriptor(
                     for: appDefault,
@@ -442,15 +442,15 @@ import Testing
             fileExists: files.contains)
     }
 
-    @Test func documentsStoragePutsEveryRowUnderModels() {
+    @Test func documentsStoragePutsEveryRowUnderFinch() {
         for choice in AppModelChoice.allCases {
             let url = AppModelLocation.appInstallURL(
                 for: choice,
                 storage: .documents,
                 documentsURL: URL(fileURLWithPath: "/documents"),
                 applicationSupportURL: URL(fileURLWithPath: "/support"))
-            #expect(url.path == "/documents/Models/\(choice.installName)",
-                    "\(choice) is not under the Files-visible Models directory")
+            #expect(url.path == "/documents/finch/\(choice.installName)",
+                    "\(choice) is not under the Files-visible finch directory")
         }
     }
 
@@ -458,34 +458,34 @@ import Testing
     /// directories exist; a text-only install still resolves to its own row.
     @Test func visionInstallWinsOverItsTextSibling() {
         let both: Set<String> = [
-            "/documents/Models/Qwen3.6-35B-A3B-3bit.finch/manifest.json",
-            "/documents/Models/Qwen3.6-35B-A3B-3bit-vision.finch/manifest.json",
+            "/documents/finch/Qwen3.6-35B-A3B-3bit.finch/manifest.json",
+            "/documents/finch/Qwen3.6-35B-A3B-3bit-vision.finch/manifest.json",
         ]
         #expect(resolveDocuments(both).path
-            == "/documents/Models/Qwen3.6-35B-A3B-3bit-vision.finch")
+            == "/documents/finch/Qwen3.6-35B-A3B-3bit-vision.finch")
 
         let textOnly: Set<String> = [
-            "/documents/Models/Qwen3.6-35B-A3B-3bit.finch/manifest.json",
+            "/documents/finch/Qwen3.6-35B-A3B-3bit.finch/manifest.json",
         ]
         #expect(resolveDocuments(textOnly).path
-            == "/documents/Models/Qwen3.6-35B-A3B-3bit.finch")
+            == "/documents/finch/Qwen3.6-35B-A3B-3bit.finch")
     }
 
     @Test func documentsStorageFindsInstallsAndFallsBackToTheDefaultRow() {
         let installed: Set<String> = [
-            "/documents/Models/Qwen3.6-35B-A3B-abliterated-3bit.finch/manifest.json",
+            "/documents/finch/Qwen3.6-35B-A3B-abliterated-3bit.finch/manifest.json",
         ]
         #expect(resolveDocuments(installed).path
-                    == "/documents/Models/Qwen3.6-35B-A3B-abliterated-3bit.finch")
+                    == "/documents/finch/Qwen3.6-35B-A3B-abliterated-3bit.finch")
 
         let gemmaOnly: Set<String> = [
-            "/documents/Models/gemma4.finch/manifest.json",
+            "/documents/finch/gemma4.finch/manifest.json",
         ]
         #expect(resolveDocuments(gemmaOnly).path
-                    == "/documents/Models/gemma4.finch")
+                    == "/documents/finch/gemma4.finch")
 
         #expect(resolveDocuments([]).path
-                    == "/documents/Models/Qwen3.6-35B-A3B-3bit.finch")
+                    == "/documents/finch/Qwen3.6-35B-A3B-3bit.finch")
     }
 
     /// The first iOS launch after this change moves installs out of
@@ -540,7 +540,7 @@ import Testing
             documentsURL: documents,
             applicationSupportURL: support)
 
-        let models = documents.appendingPathComponent("Models", isDirectory: true)
+        let models = documents.appendingPathComponent("finch", isDirectory: true)
         let fm = FileManager.default
         let migratedQwen = models.appendingPathComponent(
             "Qwen3.6-35B-A3B-3bit.finch", isDirectory: true)
@@ -573,5 +573,44 @@ import Testing
             applicationSupportURL: support)
         #expect(fm.fileExists(atPath: models.appendingPathComponent(
             "Qwen3.6-35B-A3B-3bit.finch/manifest.json").path))
+    }
+
+    /// macOS migration: the shared folder is machine-local Application
+    /// Support/finch, so existing installs move there without touching any
+    /// iCloud-synced user folder.
+    @Test func migrationMovesLegacySupportModelsIntoSharedFinchFolder() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("finchmoe-support-migration-\(UUID().uuidString)",
+                                    isDirectory: true)
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let legacyRoot = support.appendingPathComponent("FinchMoE", isDirectory: true)
+        let legacyModels = legacyRoot.appendingPathComponent("Models", isDirectory: true)
+        let legacyQwen = legacyModels.appendingPathComponent(
+            "Qwen3.6-35B-A3B-3bit.finch", isDirectory: true)
+        let legacyGemma = legacyRoot.appendingPathComponent("gemma4.finch",
+                                                            isDirectory: true)
+        for directory in [legacyQwen, legacyGemma] {
+            try FileManager.default.createDirectory(at: directory,
+                                                    withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(
+            to: legacyQwen.appendingPathComponent("manifest.json"))
+        try Data("{}".utf8).write(
+            to: legacyGemma.appendingPathComponent("manifest.json"))
+
+        AppModelLocation.prepareAppModelStorage(
+            storage: .applicationSupport,
+            applicationSupportURL: support)
+
+        let models = support.appendingPathComponent("finch", isDirectory: true)
+        let fm = FileManager.default
+        #expect(fm.fileExists(atPath: models.appendingPathComponent(
+            "Qwen3.6-35B-A3B-3bit.finch/manifest.json").path))
+        #expect(fm.fileExists(atPath: models.appendingPathComponent(
+            "gemma4.finch/manifest.json").path))
+        #expect(!fm.fileExists(atPath: legacyQwen.path))
+        #expect(!fm.fileExists(atPath: legacyGemma.path))
     }
 }

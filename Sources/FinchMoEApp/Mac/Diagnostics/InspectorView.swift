@@ -80,11 +80,12 @@ struct InspectorView: View {
                 }
             } label: {
                 settingLabel("Path", """
-                The directory this preset installs to and loads from. On iPhone \
-                and iPad it lives in the app's Documents folder, visible in \
-                Files under On My iPhone > FinchMoE > Models, so other tools can \
-                choose it. Change it with Preset, or point at an existing \
-                install with Choose Local Directory.
+                The directory this preset installs to and loads from. It lives \
+                in ~/Library/Application Support/finch, a machine-local folder \
+                shared by the Finch apps and never synced to iCloud. On iPhone \
+                and iPad the same folder appears in Files as Documents/finch. \
+                Change it with Preset, or point at an existing install with \
+                Choose Local Directory.
                 """)
             }
             LabeledContent {
