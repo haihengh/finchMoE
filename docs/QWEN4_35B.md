@@ -23,6 +23,9 @@ Both are published for download:
 - [`haihengh/Qwen4-35B-A3B-finch-4bit-vision`](https://huggingface.co/haihengh/Qwen4-35B-A3B-finch-4bit-vision)
 - [`haihengh/Qwen4-35B-A3B-finch-3bit-vision`](https://huggingface.co/haihengh/Qwen4-35B-A3B-finch-3bit-vision)
 
+The app pins the 4-bit repository at `dbb8f5b4f75e16800d97dfd4f02dbccebbaf3ac3`
+and the 3-bit repository at `d8bd0ee1520aa032871d3846bef7dbf658e307a0`.
+
 The app selector shows both under **Qwen 4**. A row reports Installed when its
 directory is present and offers **Download** when it is not; the download is
 the manifest's declared file set, verified file by file. A local folder can

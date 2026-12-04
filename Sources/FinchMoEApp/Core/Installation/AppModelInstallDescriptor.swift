@@ -657,19 +657,18 @@ private let qwen36VisionThreeBitAbliteratedDistribution = FinchDistribution(
 /// The payload is the manifest's declared bytes (all model files plus
 /// `manifest.json`); `installedBytes` adds the locally written receipt.
 ///
-/// `revision` is the repository's `main` branch while the initial upload is
-/// still publishing. The downloader records the resolved commit in its
-/// checkpoint, so a branch move is refused rather than mixed; a follow-up
-/// replaces these two strings with the resolved commit SHAs.
+/// Both repositories are pinned to the commit their first upload produced.
+/// The downloader records that commit in its checkpoint, so a later branch
+/// move cannot mix two installs.
 private let qwen4VisionFourBitDistribution = FinchDistribution(
     repoID: "haihengh/Qwen4-35B-A3B-finch-4bit-vision",
-    revision: "main",
+    revision: "dbb8f5b4f75e16800d97dfd4f02dbccebbaf3ac3",
     approximateDownloadBytes: 33_977_408_750,
     installedBytes: 33_977_436_807)
 
 private let qwen4VisionThreeBitDistribution = FinchDistribution(
     repoID: "haihengh/Qwen4-35B-A3B-finch-3bit-vision",
-    revision: "main",
+    revision: "d8bd0ee1520aa032871d3846bef7dbf658e307a0",
     approximateDownloadBytes: 29_950_845_470,
     installedBytes: 29_950_873_527)
 
