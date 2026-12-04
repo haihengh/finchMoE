@@ -85,6 +85,20 @@ both from the same binary.
   install (PLE table at raw bf16) stays directly behind it as the fallback the
   app's default-install resolution drops to. EvalPlus HumanEval on the
   shipping install scores **95.1% base / 92.1% HumanEval+**.
+- **Qwen4-35B-A3B is wired and validated** (2026-12-04) behind
+  `ArchConfig.modelFamily == "qwen4"`: the Qwen 3.8 stack — hyper-connections,
+  QSA sparse attention and the PLE n-gram head — at the Qwen 3.6 35B geometry
+  (40 layers, 2048 hidden, 256 experts top-8, 128 PLE parts × 1,250,028 rows).
+  Both routed-expert widths are repacked with the vision tower and published:
+  [`Qwen4-35B-A3B-finch-4bit-vision`](https://huggingface.co/haihengh/Qwen4-35B-A3B-finch-4bit-vision)
+  (33.98 GB installed) and
+  [`Qwen4-35B-A3B-finch-3bit-vision`](https://huggingface.co/haihengh/Qwen4-35B-A3B-finch-3bit-vision)
+  (29.95 GB installed). The app lists them as Qwen 4 rows and downloads them
+  like the other published builds; the 4-bit build is the quality pick, the
+  3-bit build the smaller and slightly faster one. A 36 GB Apple Silicon smoke
+  run measured 1.36 s / 24.2 tok/s for 4-bit and 1.15 s / 25.8 tok/s for 3-bit
+  (TTFT / decode, 4K context, prompt cache off); see
+  [docs/QWEN4_35B.md](docs/QWEN4_35B.md).
 - **Abliterated (uncensored) variants of both Qwen models are built, measured
   and published** (2026-09-27). They are repacked by the same pipeline at the
   same quantization settings, so only the weights differ, and EvalPlus shows
@@ -710,10 +724,10 @@ available. When launched from this checkout the app resolves its model from
 to run) and, within a family, the abliterated install over its base; with no
 `.finch` install present it falls back to `scratch/gemma4.finch`.
 
-The **Preset** picker in the inspector lists every entry — Gemma, both Qwen
-families in base and abliterated form, and **Local directory** for an install
-elsewhere on disk. Selecting a preset while a model is loaded is ignored; unload
-first.
+The **Preset** picker in the inspector lists every entry — Gemma; Qwen 3.6 and
+3.8 in base and abliterated form; Qwen4-35B-A3B in 4-bit and 3-bit vision form;
+and **Local directory** for an install elsewhere on disk. Selecting a preset
+while a model is loaded is ignored; unload first.
 
 #### Install the model
 
@@ -728,7 +742,8 @@ There are two remote install routes, and the preset decides which one runs.
   from the pinned Hugging Face revision and repacks them directly into the
   `.finch` layout as they arrive, which avoids a second full checkpoint on disk
   and keeps scratch memory bounded.
-- **Fetch a published `.finch`** — Qwen 3.6 and 3.8, base and abliterated. Here
+- **Fetch a published `.finch`** — Qwen 3.6, 3.8 and Qwen4, base and
+  abliterated where published. Here
   the layout already exists on the remote, so there is nothing to repack: the
   download is exactly the files the remote `manifest.json` lists, each verified
   against the digest that named it, and the receipt is written locally for the

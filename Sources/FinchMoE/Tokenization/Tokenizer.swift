@@ -45,7 +45,7 @@ public enum GFTokenizerFamily: String, Sendable, Equatable {
         // Qwen3.8-Flash-Next (qwen4_exp_text) shares the 3.6 tokenizer
         // byte-for-byte, so it lands in the same qwen3_6 handling family.
         if mt.contains("qwen3_5_moe") || mt.contains("qwen3.6") || mt.contains("qwen3_6")
-            || mt.contains("qwen4_exp") {
+            || mt.contains("qwen4_exp") || mt.contains("qwen4_moe") {
             return .qwen3_6
         }
         return .gemma4

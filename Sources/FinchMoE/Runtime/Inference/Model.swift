@@ -178,7 +178,8 @@ public struct Model {
     /// is the kernel's job). Qwen 3.6/3.8 have an untied root `lm_head.weight`.
     public var lmHead: TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try! resident(name: "lm_head.weight")
         default: return embedding
         }
@@ -211,7 +212,8 @@ public struct Model {
     /// prefix.
     public func router(layer L: Int) throws -> TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try resident(name: "\(layerPrefix).\(L).mlp.gate.weight")
         default:
             return try resident(name: "language_model.model.layers.\(L).router.proj.weight")
@@ -222,7 +224,8 @@ public struct Model {
     /// `.mlp.shared_expert.{gate,up,down}_proj.weight` names.
     public func sharedExpertGate(layer L: Int) throws -> TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try resident(name: "\(layerPrefix).\(L).mlp.shared_expert.gate_proj.weight")
         default:
             return try resident(name: "language_model.model.layers.\(L).mlp.gate_proj.weight")
@@ -230,7 +233,8 @@ public struct Model {
     }
     public func sharedExpertUp(layer L: Int) throws -> TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try resident(name: "\(layerPrefix).\(L).mlp.shared_expert.up_proj.weight")
         default:
             return try resident(name: "language_model.model.layers.\(L).mlp.up_proj.weight")
@@ -238,7 +242,8 @@ public struct Model {
     }
     public func sharedExpertDown(layer L: Int) throws -> TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try resident(name: "\(layerPrefix).\(L).mlp.shared_expert.down_proj.weight")
         default:
             return try resident(name: "language_model.model.layers.\(L).mlp.down_proj.weight")
@@ -1153,7 +1158,7 @@ extension Model {
                                      requireAffine: requireAffine,
                                      requireRaw: requireRaw,
                                      checkedIntMultiply: checkedIntMultiply)
-        case ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_8Family, ArchConfig.qwen4Family:
             try validateQwen38Layers(config: config, quant: quant,
                                      requireBF16: requireBF16,
                                      requireAffine: requireAffine,

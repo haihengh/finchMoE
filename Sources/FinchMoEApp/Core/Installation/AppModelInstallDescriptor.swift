@@ -214,6 +214,44 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         requiresVision: true,
         finchDistribution: qwen36VisionThreeBitDistribution)
 
+    /// Qwen4-35B-A3B, the Qwen3.8 architecture at the 3.6 35B geometry. Both
+    /// rows carry the published vision install and are downloadable from the
+    /// app; the 4-bit build is the quality pick, the 3-bit build the smaller
+    /// and slightly faster one. `weightsSHA256` is identical across the two
+    /// widths (only `packed_experts/` differs), so `routedExpertBits` and the
+    /// vision capability are what keep the probe from claiming the wrong one.
+    public static let qwen4_4bit_vision = AppModelInstallDescriptor(
+        displayName: "Qwen 4 35B-A3B 4-bit (Vision)",
+        repoID: "Qwen/Qwen4-35B-A3B",
+        revision: "849378c8db0d4537b7c6731738147378729d8920",
+        sourceIndexSHA256: "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+        weightsSHA256: "33ef8ea8eb45b57414a529c17e96f1adbdca8f4624eb124efbc3156f7e8d4f0d",
+        routedExpertBits: 4,
+        approximateDownloadBytes: qwen4VisionFourBitDistribution.approximateDownloadBytes,
+        installedBytes: qwen4VisionFourBitDistribution.installedBytes,
+        rangeStagingBytes: 0,
+        reserveBytes: distributionReserveBytes,
+        architecture: .qwen4_35B_A3B,
+        shortDisplayName: "Qwen 4 4-bit Vision",
+        requiresVision: true,
+        finchDistribution: qwen4VisionFourBitDistribution)
+
+    public static let qwen4_3bit_vision = AppModelInstallDescriptor(
+        displayName: "Qwen 4 35B-A3B 3-bit (Vision)",
+        repoID: "Qwen/Qwen4-35B-A3B",
+        revision: "849378c8db0d4537b7c6731738147378729d8920",
+        sourceIndexSHA256: "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+        weightsSHA256: "33ef8ea8eb45b57414a529c17e96f1adbdca8f4624eb124efbc3156f7e8d4f0d",
+        routedExpertBits: 3,
+        approximateDownloadBytes: qwen4VisionThreeBitDistribution.approximateDownloadBytes,
+        installedBytes: qwen4VisionThreeBitDistribution.installedBytes,
+        rangeStagingBytes: 0,
+        reserveBytes: distributionReserveBytes,
+        architecture: .qwen4_35B_A3B,
+        shortDisplayName: "Qwen 4 3-bit Vision",
+        requiresVision: true,
+        finchDistribution: qwen4VisionThreeBitDistribution)
+
     /// Qwen 3.8 Flash-Next 125B made by `FinchMoERepack`. Unlike 3.6 this one
     /// has a published distribution, so it is downloadable even though its own
     /// repack source is not — `repoID`/`revision` still identify the upstream
@@ -557,6 +595,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     /// that fallback answers exactly as it did before widths existed.
     public static let installable: [AppModelInstallDescriptor] = [
         .qwen3_6, .qwen3_6_3bit, .qwen3_6_3bit_vision,
+        .qwen4_4bit_vision, .qwen4_3bit_vision,
         .qwen3_6_abliterated, .qwen3_6_abliterated_vision,
         .qwen3_6_abliterated_3bit, .qwen3_6_abliterated_3bit_vision,
         .qwen3_8, .qwen3_8_vision,
@@ -583,7 +622,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
 // Abliterated twins share their base sibling's payload figure byte-for-byte
 // (verified for both 4-bit pairs), which is what lets their entries pin a
 // download size before their uploads exist. Each `revision` starts as
-// `PENDING-UPLOAD-REPLACE-ME` and is replaced with the resolved commit as the
+// `main` and is replaced with the resolved commit as the
 // matching upload lands — until then the row is visible but its download will
 // fail, which is deliberate (the alternative is a dead endpoint that looks
 // live).
@@ -613,6 +652,26 @@ private let qwen36VisionThreeBitAbliteratedDistribution = FinchDistribution(
     revision: "324c4790f266e4336d1af42dd61e7f97ccd83b9e",
     approximateDownloadBytes: 16_926_141_539,
     installedBytes: 16_926_160_702)
+
+/// Qwen4-35B-A3B vision installs repacked 2026-12-04 from the BF16 snapshot.
+/// The payload is the manifest's declared bytes (all model files plus
+/// `manifest.json`); `installedBytes` adds the locally written receipt.
+///
+/// `revision` is the repository's `main` branch while the initial upload is
+/// still publishing. The downloader records the resolved commit in its
+/// checkpoint, so a branch move is refused rather than mixed; a follow-up
+/// replaces these two strings with the resolved commit SHAs.
+private let qwen4VisionFourBitDistribution = FinchDistribution(
+    repoID: "haihengh/Qwen4-35B-A3B-finch-4bit-vision",
+    revision: "main",
+    approximateDownloadBytes: 33_977_408_750,
+    installedBytes: 33_977_436_807)
+
+private let qwen4VisionThreeBitDistribution = FinchDistribution(
+    repoID: "haihengh/Qwen4-35B-A3B-finch-3bit-vision",
+    revision: "main",
+    approximateDownloadBytes: 29_950_845_470,
+    installedBytes: 29_950_873_527)
 
 private let qwen36VisionFourBitAbliteratedDistribution = FinchDistribution(
     repoID: "haihengh/Qwen3.6-35B-A3B-finchmoe-4bit-abliterated-vision",

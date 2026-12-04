@@ -1,0 +1,145 @@
+# Qwen4-35B-A3B local support
+
+Qwen4-35B-A3B (Hugging Face `Qwen/Qwen4-35B-A3B`, revision
+`849378c8db0d4537b7c6731738147378729d8920`) uses the Qwen3.8-Flash-Next
+stack — hyper-connections, QSA sparse attention, and the PLE n-gram table —
+at the Qwen3.6 35B geometry. The Finch engine treats it as a new `qwen4`
+family whose runtime feature gates follow the Qwen3.8 path while the
+dimensions come from `ArchConfig.qwen4_35B_A3B`.
+
+## Local installs
+
+Both builds were repacked from the BF16 snapshot with `--include-vision`, so
+they carry the 27-layer / 1152-wide Qwen4 vision tower:
+
+- `models/Qwen4-35B-A3B-4bit-vision.finch` — 4-bit routed experts, 4-bit PLE,
+  4-bit attention/embedding/shared, int8 GDN and router. 33,977,436,807 bytes
+  installed.
+- `models/Qwen4-35B-A3B-3bit-vision.finch` — same resident weights, 3-bit
+  routed experts. 29,950,873,527 bytes installed.
+
+Both are published for download:
+
+- [`haihengh/Qwen4-35B-A3B-finch-4bit-vision`](https://huggingface.co/haihengh/Qwen4-35B-A3B-finch-4bit-vision)
+- [`haihengh/Qwen4-35B-A3B-finch-3bit-vision`](https://huggingface.co/haihengh/Qwen4-35B-A3B-finch-3bit-vision)
+
+The app selector shows both under **Qwen 4**. A row reports Installed when its
+directory is present and offers **Download** when it is not; the download is
+the manifest's declared file set, verified file by file. A local folder can
+still be selected directly.
+
+## Architecture
+
+| field | value |
+|---|---|
+| layers | 40 (30 GDN + 10 QSA) |
+| hidden | 2048 |
+| experts | 256, top-8 + shared |
+| attention | 16 Q / 2 KV, head dim 256 |
+| GDN | 16 key / 32 value heads, 128, conv 4 |
+| hyper-connections | 4 streams, low rank 256 |
+| QSA indexer | 4 Q / 1 KV, 128, budget 2048, block 4 |
+| PLE | 128 parts × 1,250,028 rows × 128 cols, layer 1 |
+| vocab | 248,320 |
+| context | 1,048,576 native |
+
+## Engine/test changes
+
+- New `qwen4` family string and `ArchConfig.qwen4_35B_A3B`.
+- Repacker family detection for `qwen4_moe_text` / `qwen4_moe`, PLE geometry
+  derived from `ple_embed_dim` and `ngram_vocab_size_base`, and a
+  `tokenizer-compat/` preference so the native `Qwen4Tokenizer` class does
+  not reach swift-transformers.
+- Runtime tensor validation routes `qwen4` through the Qwen3.8 layer schema.
+- Tokenizer family maps `qwen4_moe` onto the Qwen ChatML handling.
+- App descriptors and picker rows for 4-bit and 3-bit vision installs.
+
+## Benchmark
+
+Mac17,14 (36 GB), macOS 27.2.1, the models on the **external Samsung volume**,
+4K context, prompt cache **off**, temperature 0, max 256 new tokens. Three
+prompts: TCP/UDP explanation
+(26 prompt tokens), train average-speed reasoning (49), and a Python
+longest-palindrome task (44). TTFT is client-observed time to first content
+token; decode is completion tokens divided by time after the first token.
+The prefill figure is the server's live metric and is approximate on prompts
+this short.
+
+| model | installed | TTFT avg | prefill tok/s | decode tok/s | total avg |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 35B 4-bit vision | 33.98 GB | 1.36 s | ~29 | 24.2 | 10.69 s |
+| Qwen4 35B 3-bit vision | 29.95 GB | 1.15 s | ~34 | 25.8 | 10.26 s |
+| Qwen3.6 35B 3-bit vision | 16.93 GB | 0.84 s | ~48 | 32.4 | 7.62 s |
+| Qwen3.6 35B 4-bit text | 20.01 GB | 1.06 s | ~39 | 26.6 | 9.47 s |
+
+Individual Qwen4 TTFTs: 4-bit 1.15 / 1.33 / 1.60 s; 3-bit 1.10 / 1.30 /
+1.06 s. Qwen3.6 3-bit vision was 0.85 / 0.80 / 0.86 s.
+
+## Storage: internal vs external SSD
+
+The table above ran from the external Samsung volume. The same host, binary,
+prompts and settings were then run from a copy on the internal 926 GB
+"Macintosh HD" (Apple Fabric NVMe). **Warm** is the engine default, with the
+OS page cache allowed; **nocache** sets `FINCHMOE_IO_NOCACHE=1` so routed-
+expert preads bypass the page cache and the storage path is what is measured.
+Each cell is TTFT / decode tok/s, averaged over the three prompts after a
+discarded warmup:
+
+| model | internal warm | external warm | internal nocache | external nocache |
+|---|---:|---:|---:|---:|
+| Qwen4 4-bit | 0.72 s / 28.2 | 1.51 s / 18.1 | 0.76 s / 25.2 | 1.45 s / 11.9 |
+| Qwen4 3-bit | 0.76 s / 29.5 | 1.11 s / 20.4 | 0.68 s / 28.4 | 0.96 s / 17.9 |
+| Qwen3.6 3-bit vision | 0.48 s / 35.6 | 0.76 s / 31.3 | 0.49 s / 32.3 | 0.80 s / 22.7 |
+| Qwen3.6 4-bit text | 0.53 s / 32.3 | 1.14 s / 24.5 | 0.58 s / 27.9 | 1.31 s / 15.3 |
+
+Model load was ~2.3 s for every cell: the receipt path skips hashing and the
+resident weights are small, so load time is not what separates the two
+volumes. Decode is. Internal is 1.45-1.56x the external warm decode for the
+Qwen4 builds and 1.6-2.1x in the page-cache-independent `nocache` run; the
+four Qwen4 4-bit totals were 9.69 s internal warm, 15.56 s external warm,
+10.84 s internal nocache and 24.05 s external nocache. The gap is largest when
+the install cannot stay in the OS page cache, which is exactly the 16 GB M4
+mini case: a 30-34 GB install is streamed from disk on every token, so the
+internal NVMe is the right place to keep it. Qwen3.6 3-bit vision remains the
+fastest build on either volume; on internal storage Qwen4 is ~20% behind it in
+decode rather than the ~40% the external warm numbers suggested.
+
+Two caveats on this run: the Hugging Face upload of the same external model
+was active, and the internal copies had just been written, so their page cache
+was warm. The `nocache` columns are the cleaner storage comparison; the warm
+columns are what the app sees with a cache that fits.
+
+## Quality sample
+
+- TCP/UDP: all four produce accurate five-bullet answers.
+- 5-machines/5-widgets puzzle: Qwen4 4-bit, Qwen4 3-bit, and Qwen3.6 3-bit
+  all answer 5 minutes with correct reasoning.
+- Train average-speed: Qwen4 4-bit answered **48 km/h** correctly with the
+  harmonic-mean check; Qwen4 3-bit answered **50 km/h** and made an arithmetic
+  slip in the harmonic-mean line; Qwen3.6 3-bit answered 48 km/h correctly.
+  (Qwen3.6 4-bit was not scored on the long-form quality run.)
+- Longest-palindrome code: Qwen4 4-bit produced a clean, correct
+  expand-around-center implementation; Qwen4 3-bit's implementation is
+  correct but leaves an unused helper in the answer; Qwen3.6 3-bit is clean
+  and correct.
+
+This is a small sample, not a benchmark suite. It suggests the Qwen4 4-bit
+build is the quality pick and that 3-bit Qwen4 is more quantization-sensitive
+than the 3.6 3-bit build. The vendor positions Qwen4-35B-A3B near
+Qwen3.8-Flash-Next-125B; the 4-bit sample is consistent with a strong model,
+but a larger evaluation set is needed before drawing broad conclusions.
+
+The vision tower is present and passes the app's vision-capable probe, but
+the benchmark above is text-only: the local OpenAI-compatible server does not
+accept image inputs. The app's decode-service vision path is shared with
+Qwen3.6/3.8 and is the place to run an image turn.
+
+## Using it
+
+Launch the app — FinchApp's `dist/FinchMoE.app`, or this repo's
+`.build/release/FinchMoEMac` — open the model selector, choose the Qwen 4 row,
+then **Download** (or **Load** if the directory is already under `models/`).
+On a 36 GB machine the 4-bit build is the quality option; the
+3-bit build leaves more memory and is slightly faster. On a 16 GB M4 Mac mini
+both rely on expert and PLE streaming; the 3-bit build's expert cache is the
+smaller of the two (about 0.82 GiB at 16 slots).
