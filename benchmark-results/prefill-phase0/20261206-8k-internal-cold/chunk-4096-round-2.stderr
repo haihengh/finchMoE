@@ -1,0 +1,23 @@
+
+[stop=maxTokens prefill=8798tok new=1tok decode=0.00s tok/s=1430.527 prefill=62.59s (140.6tok/s)]
+[counters scope=decode forwards=0 slots=16 cb1_cpu_ms/step=0.00 other_cpu_ms/step=0.00 attention_cpu_ms/step=0.00 gdn_proj_cpu_ms/step=0.00 gdn_conv_gate_cpu_ms/step=0.00 gdn_recurrent_cpu_ms/step=0.00 router_cpu_ms/step=0.00 wait_cpu_ms/step=0.00 identity=none cb2_cpu_ms/step=0.00 io_wall_ms/step=0.00 io_plan_cpu_ms/step=0.00 io_dispatch_wall_ms/step=0.00 io_read_wall_ms/step=0.00 io_fanout_wall_ms/step=0.00 io_span_wall_ms/step=0.00 io_drain_wall_ms/step=0.00 io_thread_wall_ms/step=0.00 io_conc=n/a io_read_identity=none io_pread_wall_ms/step=0.00 io_copy_wall_ms/step=0.00 io_read_latency_ms=none io_tail_wall_ms/step=0.00 io_handoff_wall_ms/step=0.00 head_wall_ms/step=0.00 ple_wall_ms/step=0.00 hits=0 misses=0 ple_opens=0 ple_bytes=0 ple_bytes/token=- indexer_ranked=0 cbs=0 gpu_cb1_wall_ms/step=0.00 gpu_cb1_fullattn_wall_ms/step=0.00 gpu_cb1_gdn_wall_ms/step=0.00 gpu_routed_wall_ms/step=0.00 gpu_gdn_proj_ms/split=0.00 gpu_gdn_conv_ms/split=0.00 gpu_gdn_scan_ms/split=0.00 gpu_gdn_outproj_ms/split=0.00 gpu_samples=0 cbs/step=0.0 io_mb/step=0.0 expert_stride=1769472]
+[counters scope=prefill forwards=0 slots=16 cb1_cpu_ms=0.00 other_cpu_ms=0.00 attention_cpu_ms=0.00 gdn_proj_cpu_ms=0.00 gdn_conv_gate_cpu_ms=0.00 gdn_recurrent_cpu_ms=0.00 router_cpu_ms=0.00 wait_cpu_ms=0.00 identity=none cb2_cpu_ms=0.00 io_wall_ms=0.00 io_plan_cpu_ms=0.00 io_dispatch_wall_ms=19.03 io_read_wall_ms=4241.32 io_fanout_wall_ms=30.08 io_span_wall_ms=4199.06 io_drain_wall_ms=12.18 io_thread_wall_ms=25120.29 io_conc=5.98 io_read_identity=exact io_pread_wall_ms=25120.29 io_copy_wall_ms=0.00 io_read_latency_ms=p50=0.52 p90=1.05 p99=1.05 fast=0.0% n=26543 io_tail_wall_ms=1.95 io_handoff_wall_ms=0.00 head_wall_ms=0.00 ple_wall_ms=162.22 hits=0 misses=26543 ple_opens=140768 ple_bytes=11261440 ple_bytes/token=1280 indexer_ranked=0 cbs=3731 gpu_cb1_wall_ms=34146.06 gpu_cb1_fullattn_wall_ms=15172.58 gpu_cb1_gdn_wall_ms=18973.48 gpu_routed_wall_ms=25793.32 gpu_gdn_proj_ms/split=0.00 gpu_gdn_conv_ms/split=0.00 gpu_gdn_scan_ms/split=0.00 gpu_gdn_outproj_ms/split=0.00 gpu_samples=3731 prefill_cb1_cpu_ms=520.15 prefill_cb1_wait_cpu_ms=473.12 prefill_cb1_encode_cpu_ms=47.03 prefill_cb1_layers=120 prefill_cb1_fullattn_layers=30 prefill_cb1_total_s=62.42 prefill_cb1_wait_total_s=56.77 prefill_cb1_encode_total_s=5.64 prefill_cb1_identity=ok io_mb=44791.3 expert_stride=1769472]
+prefill_counters chunks=3 tiles=3371 expert_misses=26543 bytes=43.74GB MB_per_chunk=14930.4 ple_gather_wall_s=0.16 ple_gathers=8798 ple_bytes=10.74MB qwen4_buckets ple_kv_gpu_ms=0.0 ple_gate_gpu_ms=0.0 ple_conv_gpu_ms=0.0 hc_mix_gpu_ms=0.0 qsa_indexer_gpu_ms=0.0 qsa_attn_gpu_ms=0.0 other_gpu_ms=0.0
+       64.08 real         2.79 user         2.74 sys
+          1484931072  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               99632  page reclaims
+                  26  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+               53058  voluntary context switches
+               73573  involuntary context switches
+         73010953457  instructions retired
+         22370293030  cycles elapsed
+          3285388240  peak memory footprint
