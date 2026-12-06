@@ -2994,14 +2994,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                         validTokenCount: startPosition + t))
             }
 
-            for row in 0..<t {
-                qwenFusions.encodeAttnOutputGate(commandBuffer: cb,
-                                                 attn: scratch.attentionOutput,
-                                                 attnOffset: row * qDim * 2,
-                                                 gate: scratch.qwenQGate,
-                                                 gateOffset: row * qDim * 2,
-                                                 n: UInt32(qDim))
-            }
+            // One dispatch over the contiguous t·qDim elements instead of one
+            // per row: the same in-place kernel over the same element order —
+            // bit-identical, t−1 fewer dispatches (Phase 2).
+            qwenFusions.encodeAttnOutputGate(commandBuffer: cb,
+                                             attn: scratch.attentionOutput,
+                                             gate: scratch.qwenQGate,
+                                             n: UInt32(t * qDim))
             encodeInt4Projection(commandBuffer: cb,
                                  family: .o,
                                  weights: oP,
@@ -3401,11 +3400,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                          n: UInt32(D), d: UInt32(D))
         }
         commitCountingPrefill(sharedCB)
-        waitCountingPrefill(sharedCB)
-        if let error = sharedCB.error {
-            throw error
-        }
-        totalGpuRoutedNanos &+= recordGpuTime(sharedCB)
+        // Not waited here (Phase 2): the shared block's only consumer is the
+        // tail combine below, and the queue is in-order, so committing now
+        // lets its GPU time overlap the routed-tile stream's CPU issue work.
+        // The tail's own wait completes it, where its error and GPU time are
+        // recorded. Previously this wait serialized the shared block against
+        // every routed tile, once per chunk per layer.
 
         // Streamed routed-expert tiles (silu), mirroring the Gemma tile loop.
         let metadata = try prefillGroupedMoE.makeStreamedMetadataBuffers(
@@ -3567,16 +3567,17 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                           queryCount: UInt32(t),
                                           topK: UInt32(cfg.topKExperts),
                                           d: UInt32(D))
-        for row in 0..<t {
-            qwenFusions.encodeVecAdd(commandBuffer: tailCB,
-                                     a: scratch.h2, aOffset: row * D * 2,
-                                     b: scratch.h1, bOffset: row * D * 2,
-                                     d: UInt32(D))
-            qwenFusions.encodeVecAdd(commandBuffer: tailCB,
-                                     a: scratch.hidden, aOffset: row * D * 2,
-                                     b: scratch.h2, bOffset: row * D * 2,
-                                     d: UInt32(D))
-        }
+        // One dispatch per contiguous region instead of one per row: the same
+        // kernel over the same element order — bit-identical, fewer
+        // dispatches (Phase 2).
+        qwenFusions.encodeVecAdd(commandBuffer: tailCB,
+                                 a: scratch.h2,
+                                 b: scratch.h1,
+                                 d: UInt32(t * D))
+        qwenFusions.encodeVecAdd(commandBuffer: tailCB,
+                                 a: scratch.hidden,
+                                 b: scratch.h2,
+                                 d: UInt32(t * D))
         commitCountingPrefill(tailCB)
         withExtendedLifetime(metadata) {
             waitCountingPrefill(tailCB)
@@ -3584,6 +3585,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         if let error = tailCB.error {
             throw error
         }
+        // The shared block the tile stream overlapped, completed by the same
+        // wait (the queue is in-order).
+        if let error = sharedCB.error {
+            throw error
+        }
+        totalGpuRoutedNanos &+= recordGpuTime(sharedCB)
         totalGpuRoutedNanos &+= recordGpuTime(tailCB)
 
         if let hook = qwenLayerDebugHook {
@@ -5213,7 +5220,6 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 cb = splitQwen4Bucket(cb, closing: .qsaAttention, into: &qwen4Buckets)
             }
 
-            for row in 0..<t {
             // A1: the QSA selection for the whole chunk, one row per position, at the
             // selection width. Hashed here — after the row loop that writes it, not
             // inside it — because a partial selection would fingerprint as a
@@ -5231,13 +5237,14 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                           rowCount: t, rowBase: startPosition,
                           rowStrideBytes: qDim * MemoryLayout<Float16>.stride,
                           into: cb)
-                qwenFusions.encodeAttnOutputGate(commandBuffer: cb,
-                                                 attn: scratch.attentionOutput,
-                                                 attnOffset: row * qDim * 2,
-                                                 gate: scratch.qwenQGate,
-                                                 gateOffset: row * qDim * 2,
-                                                 n: UInt32(qDim))
-            }
+            // One dispatch over the contiguous t·qDim elements instead of one
+            // per row: the same in-place kernel over the same element order —
+            // bit-identical, t−1 fewer dispatches (Phase 2). The A2 hash above
+            // reads the pre-gate rows first, exactly as the per-row form did.
+            qwenFusions.encodeAttnOutputGate(commandBuffer: cb,
+                                             attn: scratch.attentionOutput,
+                                             gate: scratch.qwenQGate,
+                                             n: UInt32(t * qDim))
             encodeInt4Projection(commandBuffer: cb,
                                  family: .o,
                                  weights: oP,
@@ -5622,11 +5629,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                          n: UInt32(D), d: UInt32(D))
         }
         commitCountingPrefill(sharedCB)
-        waitCountingPrefill(sharedCB)
-        if let error = sharedCB.error {
-            throw error
-        }
-        totalGpuRoutedNanos &+= recordGpuTime(sharedCB)
+        // Not waited here (Phase 2): the shared block's only consumer is the
+        // tail combine below, and the queue is in-order, so committing now
+        // lets its GPU time overlap the routed-tile stream's CPU issue work.
+        // The tail's own wait completes it, where its error and GPU time are
+        // recorded. Previously this wait serialized the shared block against
+        // every routed tile, once per chunk per layer.
 
         // Streamed routed-expert tiles (silu), mirroring the Gemma tile loop.
         let metadata = try prefillGroupedMoE.makeStreamedMetadataBuffers(
@@ -5789,12 +5797,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                           queryCount: UInt32(t),
                                           topK: UInt32(cfg.topKExperts),
                                           d: UInt32(D))
-        for row in 0..<t {
-            qwenFusions.encodeVecAdd(commandBuffer: tailCB,
-                                     a: scratch.h2, aOffset: row * D * 2,
-                                     b: scratch.h1, bOffset: row * D * 2,
-                                     d: UInt32(D))
-        }
+        // One dispatch over the contiguous t·D elements instead of one per
+        // row: the same kernel over the same element order — bit-identical,
+        // t−1 fewer dispatches (Phase 2).
+        qwenFusions.encodeVecAdd(commandBuffer: tailCB,
+                                 a: scratch.h2,
+                                 b: scratch.h1,
+                                 d: UInt32(t * D))
         snapRowValue("mlpBlockIn", scratch.h2, snapRow * D, into: tailCB,
                      elements: D)
         snapRowValue("sharedOut", scratch.h1, snapRow * D, into: tailCB,
@@ -5818,6 +5827,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         if let error = tailCB.error {
             throw error
         }
+        // The shared block the tile stream overlapped, completed by the same
+        // wait (the queue is in-order).
+        if let error = sharedCB.error {
+            throw error
+        }
+        totalGpuRoutedNanos &+= recordGpuTime(sharedCB)
         totalGpuRoutedNanos &+= recordGpuTime(tailCB)
         drainSnapshots()
 
