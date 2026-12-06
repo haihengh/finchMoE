@@ -118,7 +118,8 @@ final class QSAIndexer {
         idxDim: UInt32,
         nRot: UInt32 = UInt32(defaultNRot),
         theta: Float = defaultTheta,
-        eps: Float = defaultEps
+        eps: Float = defaultEps,
+        rows: UInt32 = 1
     ) {
         precondition(idxDim <= UInt32(Self.maxDim),
                      "indexer head dim \(idxDim) exceeds the kernels' one-thread-per-dim width (\(Self.maxDim))")
@@ -127,8 +128,10 @@ final class QSAIndexer {
         // caller handing over a timeline shorter than `pos + 1` rows (a
         // chunk-local slice, say) would have the kernel write past its end,
         // where the driver cannot order that write against anything. Say the
-        // bound here rather than leaving it to the kernel's arithmetic.
-        precondition(kRaw.length >= Int(pos + 1) * Int(idxDim) * MemoryLayout<Float16>.stride,
+        // bound here rather than leaving it to the kernel's arithmetic. Under
+        // batching (`rows` > 1) `pos` is the first position and the span is
+        // `pos + rows` rows.
+        precondition(kRaw.length >= Int(pos + rows) * Int(idxDim) * MemoryLayout<Float16>.stride,
                      "raw timeline is \(kRaw.length) bytes, too short for position \(pos) "
                      + "at idxDim \(idxDim)")
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
@@ -149,9 +152,12 @@ final class QSAIndexer {
         enc.setBytes(&nRotVar,   length: MemoryLayout<UInt32>.size, index: 7)
         enc.setBytes(&thetaVar,  length: MemoryLayout<Float>.size,  index: 8)
         enc.setBytes(&epsVar,    length: MemoryLayout<Float>.size,  index: 9)
-        // One threadgroup per query head, plus one for the shared key head.
+        // One threadgroup per query head, plus one for the shared key head —
+        // per row. `rows` rows batch by flattening: the grid's x axis is
+        // rows·(nHeads+1), and the kernel divides the flat group index into
+        // (row, head), indexing each row's own slices at position pos + row.
         enc.dispatchThreadgroups(
-            MTLSize(width: Int(nHeads) + 1, height: 1, depth: 1),
+            MTLSize(width: (Int(nHeads) + 1) * Int(rows), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: Self.width(psoQKPost), height: 1, depth: 1))
         enc.endEncoding()
     }

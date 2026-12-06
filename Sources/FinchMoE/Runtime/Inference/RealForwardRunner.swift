@@ -4996,9 +4996,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                      tokenCount: t,
                                      xStrideElements: D,
                                      yStrideElements: projDim)
-                for row in 0..<t {
-                    let pos = startPosition + row
-                    if let mropePositions, let mropeSection {
+                if let mropePositions, let mropeSection {
+                    // The mRoPE triple varies per row, so this branch stays
+                    // per-row until the kernel grows a positions buffer.
+                    for row in 0..<t {
+                        let pos = startPosition + row
                         let p = mropePositions[mropePositions.startIndex + row]
                         try qsaIndexer.encodeQKPostMRoPE(
                             commandBuffer: cb,
@@ -5019,23 +5021,25 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                             nRot: UInt32(st.nRot),
                             theta: st.theta,
                             eps: st.eps)
-                    } else {
-                        qsaIndexer.encodeQKPost(
-                            commandBuffer: cb,
-                            qk: scratch.qwen38IdxQKProj,
-                            qkOffset: row * projDim * MemoryLayout<Float16>.stride,
-                            qGamma: idxQGamma.buffer,
-                            qGammaOffset: Int(idxQGamma.offset),
-                            qOut: scratch.qwen38IdxQ,
-                            qOutOffset: row * nHeads * idxDim * MemoryLayout<Float16>.stride,
-                            kRaw: lay.rawKeys,
-                            pos: UInt32(pos),
-                            nHeads: UInt32(nHeads),
-                            idxDim: UInt32(idxDim),
-                            nRot: UInt32(st.nRot),
-                            theta: st.theta,
-                            eps: st.eps)
                     }
+                } else {
+                    // One 2D dispatch over (heads, rows) instead of one per
+                    // row (Phase 2): the kernel derives pos = base + row and
+                    // indexes each row's slices.
+                    qsaIndexer.encodeQKPost(
+                        commandBuffer: cb,
+                        qk: scratch.qwen38IdxQKProj,
+                        qGamma: idxQGamma.buffer,
+                        qGammaOffset: Int(idxQGamma.offset),
+                        qOut: scratch.qwen38IdxQ,
+                        kRaw: lay.rawKeys,
+                        pos: UInt32(startPosition),
+                        nHeads: UInt32(nHeads),
+                        idxDim: UInt32(idxDim),
+                        nRot: UInt32(st.nRot),
+                        theta: st.theta,
+                        eps: st.eps,
+                        rows: UInt32(t))
                 }
                 // The indexer's own q and its raw key timeline, after the
                 // projection and the layer norms. The keys are the interesting
