@@ -102,7 +102,11 @@ struct PrefillChunkScratchLayout: Sendable, Equatable {
         self.sharedIntermediate = config.intermediateSize
         self.routedIntermediate = config.moeIntermediateSize
         self.topK = config.topKExperts
-        self.routedPairMicrobatchRows = max(1, min(routedPairMicrobatchRows, 128))
+        // The A/B knob for the Phase 3 tiled-path microbatch sweep:
+        // FQ_PREFILL_MICROBATCH=<rows> overrides the default 32 (capped 128).
+        let envRows = ProcessInfo.processInfo.environment["FQ_PREFILL_MICROBATCH"]
+            .flatMap(Int.init) ?? routedPairMicrobatchRows
+        self.routedPairMicrobatchRows = max(1, min(envRows, 128))
         if isQwen {
             let qkvDim = config.linearNumKeyHeads * config.linearKeyHeadDim * 2
                 + config.linearNumValueHeads * config.linearValueHeadDim
