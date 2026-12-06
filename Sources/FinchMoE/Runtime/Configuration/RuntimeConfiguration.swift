@@ -24,7 +24,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     /// must hold every routed expert at once (`PreadExpertStreamer` traps
     /// below that), so 3.8 (top-k 10) cannot use the 8-slot setting. The app
     /// filters its picker and clamps its effective options accordingly.
-    public static let allowedExpertCacheSlots = [8, 10, 16, 24, 32]
+    public static let allowedExpertCacheSlots = [8, 10, 16, 24, 32, 64, 128, 256]
     // Prefill cost is dominated by re-reading a layer's routed-expert pool once
     // per chunk (the LFU cache holds singles of experts, not the pool), so the
     // chunk size is the prefill I/O divisor. The ceiling was 128 — the upstream
@@ -32,7 +32,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     // experts make the union saturate far earlier. Prefill scratch is ~154 KiB
     // per chunk token for Qwen 3.6, so 512 costs ~79 MiB and 1024 ~158 MiB
     // against a ~1.1 GiB resident budget.
-    public static let allowedPrefillChunkTokens = [32, 64, 128, 256, 512, 1024]
+    public static let allowedPrefillChunkTokens = [32, 64, 128, 256, 512, 1024, 2048, 4096]
     /// The shipping chunk, and the top of the list above. Measured on the 3.8
     /// 125B at 2,907 tokens: 512 prefills in 141.6 s having read 127.7 GB at
     /// 4.91 GB peak RSS; 1,024 in 111.3 s having read 72.1 GB at 4.84 GB. GPU

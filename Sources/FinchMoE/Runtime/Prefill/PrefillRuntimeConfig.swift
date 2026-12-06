@@ -172,7 +172,7 @@ public struct PrefillRuntimeConfig: Sendable, Equatable {
         case chunked
     }
 
-    public static let maxChunkTokens = 1024
+    public static let maxChunkTokens = 4096
 
     public let mode: Mode
     public let chunkTokens: Int
