@@ -3387,18 +3387,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                             yStrideElements: D,
                                             activation: .silu)
         let sharedGate = try model.sharedExpertGateProj(layer: L)
-        for row in 0..<t {
-            qwenFusions.encodeSharedGate(commandBuffer: sharedCB,
-                                         weights: sharedGate.buffer,
-                                         weightsOffset: Int(sharedGate.offset),
-                                         scales: sharedGate.buffer,
-                                         scalesOffset: Int(sharedGate.scaleOffset),
-                                         biases: sharedGate.buffer,
-                                         biasesOffset: Int(sharedGate.biasOffset),
-                                         x: scratch.denseX, xOffset: row * D * 2,
-                                         h1: scratch.h1, h1Offset: row * D * 2,
-                                         n: UInt32(D), d: UInt32(D))
-        }
+        // One dispatch of t threadgroups instead of one per row (Phase 2):
+        // the kernel indexes its row by the threadgroup id, so the per-row
+        // math is unchanged.
+        qwenFusions.encodeSharedGate(commandBuffer: sharedCB,
+                                     weights: sharedGate.buffer,
+                                     weightsOffset: Int(sharedGate.offset),
+                                     scales: sharedGate.buffer,
+                                     scalesOffset: Int(sharedGate.scaleOffset),
+                                     biases: sharedGate.buffer,
+                                     biasesOffset: Int(sharedGate.biasOffset),
+                                     x: scratch.denseX,
+                                     h1: scratch.h1,
+                                     n: UInt32(D), d: UInt32(D),
+                                     rows: UInt32(t))
         commitCountingPrefill(sharedCB)
         // Not waited here (Phase 2): the shared block's only consumer is the
         // tail combine below, and the queue is in-order, so committing now
@@ -5616,18 +5618,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                             yStrideElements: D,
                                             activation: .silu)
         let sharedGate = try model.sharedExpertGateProj(layer: L)
-        for row in 0..<t {
-            qwenFusions.encodeSharedGate(commandBuffer: sharedCB,
-                                         weights: sharedGate.buffer,
-                                         weightsOffset: Int(sharedGate.offset),
-                                         scales: sharedGate.buffer,
-                                         scalesOffset: Int(sharedGate.scaleOffset),
-                                         biases: sharedGate.buffer,
-                                         biasesOffset: Int(sharedGate.biasOffset),
-                                         x: scratch.denseX, xOffset: row * D * 2,
-                                         h1: scratch.h1, h1Offset: row * D * 2,
-                                         n: UInt32(D), d: UInt32(D))
-        }
+        // One dispatch of t threadgroups instead of one per row (Phase 2):
+        // the kernel indexes its row by the threadgroup id, so the per-row
+        // math is unchanged.
+        qwenFusions.encodeSharedGate(commandBuffer: sharedCB,
+                                     weights: sharedGate.buffer,
+                                     weightsOffset: Int(sharedGate.offset),
+                                     scales: sharedGate.buffer,
+                                     scalesOffset: Int(sharedGate.scaleOffset),
+                                     biases: sharedGate.buffer,
+                                     biasesOffset: Int(sharedGate.biasOffset),
+                                     x: scratch.denseX,
+                                     h1: scratch.h1,
+                                     n: UInt32(D), d: UInt32(D),
+                                     rows: UInt32(t))
         commitCountingPrefill(sharedCB)
         // Not waited here (Phase 2): the shared block's only consumer is the
         // tail combine below, and the queue is in-order, so committing now

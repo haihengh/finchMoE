@@ -148,28 +148,33 @@ void qwen_attn_output_gate(
 // qwen_shared_gate — shared_expert_gate [1, N] GEMV + sigmoid scalar, then
 // scales the shared-expert output in place:
 //     h1[i] *= sigmoid(dot(W, x))
-// One 32-thread SIMD group: dot over the int4-affine row, lane 0 computes the
-// scalar, then all lanes scale h1. N % 64 == 0 (validated by the wrapper).
+// One 32-thread SIMD group per row: dot over the int4-affine row, lane 0
+// computes the scalar, then all lanes scale h1. N % 64 == 0 (validated by
+// the wrapper). The grid's x dimension is the row count, so a whole
+// prefill chunk batches into one dispatch; the decode path dispatches one
+// row exactly as before.
 // ============================================================================
 [[kernel, max_total_threads_per_threadgroup(32)]]
 void qwen_shared_gate(
     device const uint8_t* W      [[buffer(0)]],  // [N/2] nibbles, one row
     device const bfloat*  scales [[buffer(1)]],  // [N/64] BF16
     device const bfloat*  biases [[buffer(2)]],  // [N/64] BF16
-    device const half*    x      [[buffer(3)]],  // [N] FP16
-    device       half*    h1     [[buffer(4)]],  // [D] FP16 in place
+    device const half*    x      [[buffer(3)]],  // [rows][N] FP16
+    device       half*    h1     [[buffer(4)]],  // [rows][D] FP16 in place
     constant     uint&    N      [[buffer(5)]],
     constant     uint&    D      [[buffer(6)]],
-    uint  lane                   [[thread_index_in_simdgroup]]
+    uint  lane                   [[thread_index_in_simdgroup]],
+    uint  row                    [[threadgroup_position_in_grid]]
 ) {
+    const uint rowBase = row * D;
     const uint n_groups = N / kQwenGroupSize;
     float acc = 0.0f;
     for (uint g = 0; g < n_groups; ++g) {
         const float s = float(scales[g]);
         const float b = float(biases[g]);
         const uint8_t byte = W[g * (kQwenGroupSize / 2u) + lane];
-        const float x0 = float(x[g * kQwenGroupSize + lane * 2u]);
-        const float x1 = float(x[g * kQwenGroupSize + lane * 2u + 1u]);
+        const float x0 = float(x[rowBase + g * kQwenGroupSize + lane * 2u]);
+        const float x1 = float(x[rowBase + g * kQwenGroupSize + lane * 2u + 1u]);
         float dot = fma(float(uint(byte & 0x0Fu)), x0, 0.0f);
         dot = fma(float(uint(byte >> 4)), x1, dot);
         const float sum = x0 + x1;
@@ -179,7 +184,7 @@ void qwen_shared_gate(
     acc = simd_sum(acc);
     const float gate = qwen_sigmoid(acc);
     for (uint i = lane; i < D; i += 32u) {
-        h1[i] = half(float(h1[i]) * gate);
+        h1[rowBase + i] = half(float(h1[rowBase + i]) * gate);
     }
 }
 
