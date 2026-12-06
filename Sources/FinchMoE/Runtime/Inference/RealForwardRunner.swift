@@ -130,6 +130,28 @@ internal enum PrefillProjectionDispatchPolicy {
     }
 }
 
+/// Prefill-stage buckets for the Qwen4 tuning work (`FQ_QWEN4_BUCKETS=1`):
+/// the PLE n-gram block's projections/gate/conv, the per-layer
+/// hyper-connection mix, and the QSA indexer versus the sparse attention on
+/// the full layers — the fixed per-token costs Phase 4 of the prefill plan
+/// targets. Recorded the same way as the GDN sub-stage split: each stage is
+/// committed as its own command buffer, and the buffers are timed after the
+/// layer's existing wait, so the sync pattern (and the overlap) is unchanged.
+///
+/// `other` closes the regions *between* the named buckets (the GDN body, the
+/// attention projections and epilogue, the row-hash passes), so every encode
+/// lands in a bucket, `other`, the layer's cb1, or the routed tail — no
+/// committed buffer goes untimed.
+private enum PrefillQwen4Bucket: Int {
+    case pleKeyValue
+    case pleGate
+    case pleConv
+    case hcMix
+    case qsaIndexer
+    case qsaAttention
+    case other
+}
+
 public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporting, ContinuableLogitProducer, @unchecked Sendable {
     private struct LayerSharedExpertProjections {
         let gate: SharedExpertInt8Proj
@@ -318,6 +340,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// `FQ_GDN_SPLIT=1`: commit the GDN sub-stages as separate command buffers
     /// so each reports its own GPU time. See `totalGpuGdnProjNanos`.
     private var gdnSubStageSplit = false
+    /// `FQ_QWEN4_BUCKETS=1`: commit the Qwen4 prefill stages (PLE key/value,
+    /// gate, conv; the hyper-connection mix; the QSA indexer and the sparse
+    /// attention) as separate command buffers so each reports its own GPU
+    /// time. The same boundary mechanism as `FQ_GDN_SPLIT`; exclusive with it,
+    /// because two splitters would claim each other's stage buffers.
+    private var qwen4BucketSplit = false
     /// Batch the int8 projections the GDN layers spend their time in, instead
     /// of re-walking the weight matrix once per token. On by default;
     /// `FQ_INT8_GEMM=0` restores the per-token GEMV. See `PrefillInt8Gemm`.
@@ -876,6 +904,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             // 64k. It is opt-in, and the dump reports the cost at startup.
             self.gdnSubStageSplit = ProcessInfo.processInfo
                 .environment["FQ_GDN_SPLIT"] == "1"
+            self.qwen4BucketSplit = ProcessInfo.processInfo
+                .environment["FQ_QWEN4_BUCKETS"] == "1"
+                && !self.gdnSubStageSplit
             // On by default: the batched kernel replaces one GEMV dispatch per
             // token with a tiled one that reuses the weight tile across the
             // token dimension, worth 82.6 s -> 22.3 s of projection work on a
@@ -1321,6 +1352,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// gives: it is a GEMM but it runs last, so it cannot share stage 1.
     public private(set) var totalGpuGdnOutProjNanos: UInt64 = 0
 
+    // The Qwen4 prefill-stage buckets (`FQ_QWEN4_BUCKETS=1`). Prefill-only GPU
+    // wall time, and — like the GDN sub-stage split beside them — zero unless
+    // the split is on, in which case `totalGpuCb1Nanos` collapses to the
+    // layer's post-bucket remainder: read the buckets against the *unsplit*
+    // totals.
+    public private(set) var totalGpuPleKeyValueNanos: UInt64 = 0
+    public private(set) var totalGpuPleGateNanos: UInt64 = 0
+    public private(set) var totalGpuPleConvNanos: UInt64 = 0
+    public private(set) var totalGpuHcMixNanos: UInt64 = 0
+    public private(set) var totalGpuQsaIndexerNanos: UInt64 = 0
+    public private(set) var totalGpuQsaAttentionNanos: UInt64 = 0
+    /// The regions between the named buckets: the GDN body, the attention
+    /// projections/epilogue, and the row-hash passes. With this the buckets,
+    /// `totalGpuCb1Nanos`, and `totalGpuRoutedNanos` tile the whole prefill
+    /// GPU time under the split.
+    public private(set) var totalGpuQwen4OtherNanos: UInt64 = 0
+
     // The PLE n-gram gather, which is Qwen-3.8-only and appears in no other
     // counter: it runs before the layer loop, once per head, and reads rows
     // straight off disk from a table far too large to cache. Wall clock, not
@@ -1421,6 +1469,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         }
         commitCountingPrefill(cb)
         if let stage { pending.append((stage: stage, cb: cb)) }
+        return next
+    }
+
+    /// Close the current Qwen4 bucket stage and open the next one — the same
+    /// commit-and-reopen as `splitGdnSubStage`, at the `FQ_QWEN4_BUCKETS`
+    /// boundaries. Nothing waits; the layer's single existing wait completes
+    /// the extra buffers, and the boundaries are what a GPU timestamp reports.
+    private func splitQwen4Bucket(
+        _ cb: MTLCommandBuffer,
+        closing bucket: PrefillQwen4Bucket?,
+        into pending: inout [(bucket: PrefillQwen4Bucket, cb: MTLCommandBuffer)]
+    ) -> MTLCommandBuffer {
+        guard qwen4BucketSplit, let next = ctx.queue.makeCommandBuffer() else {
+            return cb
+        }
+        commitCountingPrefill(cb)
+        if let bucket { pending.append((bucket: bucket, cb: cb)) }
         return next
     }
 
@@ -1798,9 +1863,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             for row in 0..<t {
                 let position = startPosition + row
                 pleHost.record(position: position, token: tokens[tokens.startIndex + row])
+                // Counted exactly as the decode site counts: wall clock over
+                // the synchronous host read (the hash is inside `record`/
+                // `gather`), one open per head, and a byte delta so prefill and
+                // decode accumulate into the same totals without double counts.
+                let tPle = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let pleBytesBefore = pleHost.totalRowBytesRead
                 let gathered = try pleHost.gather(atPosition: position) { part in
-                    try model.openPLEPart(part)
+                    totalPlePartOpens &+= 1
+                    return try model.openPLEPart(part)
                 }
+                totalPleRowBytes &+= pleHost.totalRowBytesRead &- pleBytesBefore
+                totalPleGatherNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- tPle
+                totalPleGathers &+= 1
                 // The gather is one token's n-gram row set; it can only ever be
                 // this wide, but a short read would be silent garbage.
                 precondition(gathered.count >= width,
@@ -4483,6 +4558,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         // The buffers the split closed, timed together after this layer’s one
         // existing wait. Empty unless `FQ_GDN_SPLIT=1`.
         var gdnSubStages: [(stage: Int, cb: MTLCommandBuffer)] = []
+        // The Qwen4 stage buckets, drained at the same wait. Empty unless
+        // `FQ_QWEN4_BUCKETS=1` (and that flag excludes the GDN split).
+        var qwen4Buckets: [(bucket: PrefillQwen4Bucket, cb: MTLCommandBuffer)] = []
         let t = tokenCount
         let D = cfg.hiddenSize
         let hc = cfg.hyperConnectionCount
@@ -4574,6 +4652,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             let dil  = UInt32(cfg.ngramSize)
             // No batched int8 QMM exists — one decode-style GEMV per projection
             // per token, exactly as the 3.6 GDN body does it.
+            cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
             encodeRepeatedInt8(commandBuffer: cb,
                                weights: keyP,
                                x: scratch.qwen38PleGathered,
@@ -4608,6 +4687,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                                 out: scratch.qwen38PleQueryNormed,
                                                 d: UInt32(D), hc: UInt32(hc),
                                                 tokens: tokens32, eps: eps)
+            cb = splitQwen4Bucket(cb, closing: .pleKeyValue, into: &qwen4Buckets)
             ple.encodeSeqGate(commandBuffer: cb,
                               key: scratch.qwen38PleKeyNormed,
                               query: scratch.qwen38PleQueryNormed,
@@ -4619,6 +4699,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                     gate: scratch.qwen38PleGate,
                                     gated: scratch.qwen38PleGated,
                                     d: UInt32(D), hc: UInt32(hc), tokens: tokens32)
+            cb = splitQwen4Bucket(cb, closing: .pleGate, into: &qwen4Buckets)
             hyperConnection.encodeSeqGroupedRMS(commandBuffer: cb,
                                                 x: scratch.qwen38PleGated,
                                                 gamma: normC.buffer,
@@ -4645,9 +4726,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                gated: scratch.qwen38PleGated,
                                conv: scratch.qwen38PleConvOut,
                                n: tokens32 * planeN)
+            cb = splitQwen4Bucket(cb, closing: .pleConv, into: &qwen4Buckets)
         }
 
         // --- attn mix ---------------------------------------------------------
+        cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
         encodeQwen38SeqMix(commandBuffer: cb,
                            norm: attnMixW.hcNorm, down: attnMixW.mixDown,
                            up: attnMixW.mixUp, blockInject: attnMixW.blockInject,
@@ -4657,6 +4740,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                            scratch: scratch,
                            d: UInt32(D), hc: UInt32(hc), lowrank: UInt32(lowrank),
                            tokens: tokens32, invHc: invHc, eps: eps)
+        cb = splitQwen4Bucket(cb, closing: .hcMix, into: &qwen4Buckets)
         snapRowValue("attnBlockIn", scratch.normed, snapRow * D, into: cb, elements: D)
 
         if isFull {
@@ -4849,6 +4933,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 let nKVHeads = st.numKVHeads
                 let projDim = (nHeads + nKVHeads) * idxDim
 
+                cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
                 encodeInt4Projection(commandBuffer: cb,
                                      family: .kv,
                                      weights: idxQK,
@@ -4999,6 +5084,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                         r: UInt32(r),
                         budget: UInt32(st.budget))
                 }
+                cb = splitQwen4Bucket(cb, closing: .qsaIndexer, into: &qwen4Buckets)
             }
 
             // Per row, exactly as decode: the dense rows take the whole
@@ -5015,6 +5101,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             }
             let kBuf = kv.keyBuffer(layer: L, validTokenCount: endPosition)
             let vBuf = kv.valueBuffer(layer: L, validTokenCount: endPosition)
+            // Only label this "QSA attention" where the selection exists; a
+            // full layer without an indexer takes the dense path for every row.
+            if qsaLayer != nil {
+                cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
+            }
             for row in 0..<t {
                 let pos = startPosition + row
                 if idxCapacity >= pos + 1 {
@@ -5074,6 +5165,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                   rowStrideBytes: mdBytes, rowBytes: mdBytes,
                                   into: cb)
                 }
+            }
+            if qsaLayer != nil {
+                cb = splitQwen4Bucket(cb, closing: .qsaAttention, into: &qwen4Buckets)
             }
 
             for row in 0..<t {
@@ -5339,6 +5433,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         // After the attention block's write-back, before the routed tail.
         encodePlaneRowHash(scratch, layer: L, stage: 1, tokenCount: t,
                            rowBase: startPosition, into: cb)
+        cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
         encodeQwen38SeqMix(commandBuffer: cb,
                            norm: ffnMixW.hcNorm, down: ffnMixW.mixDown,
                            up: ffnMixW.mixUp, blockInject: ffnMixW.blockInject,
@@ -5348,6 +5443,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                            scratch: scratch,
                            d: UInt32(D), hc: UInt32(hc), lowrank: UInt32(lowrank),
                            tokens: tokens32, invHc: invHc, eps: eps)
+        cb = splitQwen4Bucket(cb, closing: .hcMix, into: &qwen4Buckets)
         snapRowValue("ffnBlockIn", scratch.denseX, snapRow * D, into: cb, elements: D)
 
         // Router (both layer types): plain softmax over all experts, top-8
@@ -5394,6 +5490,21 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             }
         }
         gdnSubStages.removeAll()
+        // The Qwen4 buckets, same contract: committed before the layer's wait,
+        // timed after it.
+        for sub in qwen4Buckets {
+            guard sub.cb.status == .completed else { continue }
+            switch sub.bucket {
+            case .pleKeyValue: totalGpuPleKeyValueNanos &+= recordGpuTime(sub.cb)
+            case .pleGate: totalGpuPleGateNanos &+= recordGpuTime(sub.cb)
+            case .pleConv: totalGpuPleConvNanos &+= recordGpuTime(sub.cb)
+            case .hcMix: totalGpuHcMixNanos &+= recordGpuTime(sub.cb)
+            case .qsaIndexer: totalGpuQsaIndexerNanos &+= recordGpuTime(sub.cb)
+            case .qsaAttention: totalGpuQsaAttentionNanos &+= recordGpuTime(sub.cb)
+            case .other: totalGpuQwen4OtherNanos &+= recordGpuTime(sub.cb)
+            }
+        }
+        qwen4Buckets.removeAll()
         drainSnapshots()
 
         // CPU readback of the router indices → expert grouping, as in decode.

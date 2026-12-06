@@ -241,13 +241,27 @@ public func run(args: Args,
             let perChunkMB = chunks > 0
                 ? Double(bytes) / Double(chunks) / 1_048_576.0
                 : 0
+            // The Qwen4 stage buckets are zero unless FQ_QWEN4_BUCKETS=1 (they
+            // cost extra command buffers), and `ple_gather_wall` covers the
+            // synchronous host-side hash/gather the prefill loop now counts
+            // into the same totals the decode path uses.
             let line = String(
-                format: "prefill_counters chunks=%llu tiles=%llu expert_misses=%llu bytes=%.2fGB MB_per_chunk=%.1f",
+                format: "prefill_counters chunks=%llu tiles=%llu expert_misses=%llu bytes=%.2fGB MB_per_chunk=%.1f ple_gather_wall_s=%.2f ple_gathers=%llu ple_bytes=%.2fMB qwen4_buckets ple_kv_gpu_ms=%.1f ple_gate_gpu_ms=%.1f ple_conv_gpu_ms=%.1f hc_mix_gpu_ms=%.1f qsa_indexer_gpu_ms=%.1f qsa_attn_gpu_ms=%.1f other_gpu_ms=%.1f",
                 chunks,
                 runner.totalPrefillTiles,
                 runner.totalPrefillExpertMisses,
                 Double(bytes) / 1_073_741_824.0,
-                perChunkMB)
+                perChunkMB,
+                Double(runner.totalPleGatherNanos) / 1e9,
+                runner.totalPleGathers,
+                Double(runner.totalPleRowBytes) / 1_048_576.0,
+                Double(runner.totalGpuPleKeyValueNanos) / 1e6,
+                Double(runner.totalGpuPleGateNanos) / 1e6,
+                Double(runner.totalGpuPleConvNanos) / 1e6,
+                Double(runner.totalGpuHcMixNanos) / 1e6,
+                Double(runner.totalGpuQsaIndexerNanos) / 1e6,
+                Double(runner.totalGpuQsaAttentionNanos) / 1e6,
+                Double(runner.totalGpuQwen4OtherNanos) / 1e6)
             stderr.write(Data((line + "\n").utf8))
         }
         // The engine's own pread sequence, for the offline replay. Written on

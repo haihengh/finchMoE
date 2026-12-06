@@ -1,0 +1,32 @@
+=== chunk=512 round=warmup ===
+[chunk=512 round=warmup] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=1123.725 prefill=26.55s (110.7tok/s)] | prefill_counters chunks=6 tiles=5939 expert_misses=46688 bytes=76.94GB MB_per_chunk=13131.0 | rss_bytes=1191116800
+=== chunk=1024 round=warmup ===
+[chunk=1024 round=warmup] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=1336.830 prefill=23.70s (124.1tok/s)] | prefill_counters chunks=3 tiles=3270 expert_misses=25704 bytes=42.36GB MB_per_chunk=14458.5 | rss_bytes=852475904
+=== chunk=2048 round=warmup ===
+[chunk=2048 round=warmup] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=1278.751 prefill=22.38s (131.3tok/s)] | prefill_counters chunks=2 tiles=2249 expert_misses=17712 bytes=29.19GB MB_per_chunk=14944.5 | rss_bytes=704692224
+=== chunk=4096 round=warmup ===
+[chunk=4096 round=warmup] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=827.116 prefill=21.12s (139.2tok/s)] | prefill_counters chunks=1 tiles=1191 expert_misses=9377 bytes=15.45GB MB_per_chunk=15823.7 | rss_bytes=525418496
+=== chunk=512 round=1 ===
+[chunk=512 round=1] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=529.651 prefill=26.57s (110.7tok/s)] | prefill_counters chunks=6 tiles=5939 expert_misses=46731 bytes=77.01GB MB_per_chunk=13143.1 | rss_bytes=1328070656
+=== chunk=1024 round=1 ===
+[chunk=1024 round=1] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=1335.128 prefill=23.41s (125.6tok/s)] | prefill_counters chunks=3 tiles=3266 expert_misses=25675 bytes=42.31GB MB_per_chunk=14442.2 | rss_bytes=1107984384
+=== chunk=2048 round=1 ===
+[chunk=2048 round=1] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=753.017 prefill=22.16s (132.7tok/s)] | prefill_counters chunks=2 tiles=2254 expert_misses=17734 bytes=29.22GB MB_per_chunk=14963.1 | rss_bytes=791904256
+=== chunk=4096 round=1 ===
+[chunk=4096 round=1] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=938.953 prefill=20.95s (140.4tok/s)] | prefill_counters chunks=1 tiles=1190 expert_misses=9371 bytes=15.44GB MB_per_chunk=15813.6 | rss_bytes=489439232
+=== chunk=512 round=2 ===
+[chunk=512 round=2] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=1422.280 prefill=26.66s (110.3tok/s)] | prefill_counters chunks=6 tiles=5944 expert_misses=46721 bytes=76.99GB MB_per_chunk=13140.3 | rss_bytes=1418444800
+=== chunk=1024 round=2 ===
+[chunk=1024 round=2] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=1140.376 prefill=24.30s (121.0tok/s)] | prefill_counters chunks=3 tiles=3265 expert_misses=25691 bytes=42.34GB MB_per_chunk=14451.2 | rss_bytes=732299264
+=== chunk=2048 round=2 ===
+[chunk=2048 round=2] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=340.474 prefill=23.09s (127.3tok/s)] | prefill_counters chunks=2 tiles=2253 expert_misses=17739 bytes=29.23GB MB_per_chunk=14967.3 | rss_bytes=641941504
+=== chunk=4096 round=2 ===
+[chunk=4096 round=2] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=723.593 prefill=21.92s (134.1tok/s)] | prefill_counters chunks=1 tiles=1190 expert_misses=9368 bytes=15.44GB MB_per_chunk=15808.5 | rss_bytes=479199232
+=== chunk=512 round=3 ===
+[chunk=512 round=3] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=756.412 prefill=28.11s (104.6tok/s)] | prefill_counters chunks=6 tiles=5944 expert_misses=46701 bytes=76.96GB MB_per_chunk=13134.7 | rss_bytes=1418559488
+=== chunk=1024 round=3 ===
+[chunk=1024 round=3] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=476.869 prefill=24.54s (119.8tok/s)] | prefill_counters chunks=3 tiles=3260 expert_misses=25667 bytes=42.30GB MB_per_chunk=14437.7 | rss_bytes=728989696
+=== chunk=2048 round=3 ===
+[chunk=2048 round=3] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=344.360 prefill=22.35s (131.5tok/s)] | prefill_counters chunks=2 tiles=2252 expert_misses=17722 bytes=29.20GB MB_per_chunk=14952.9 | rss_bytes=702709760
+=== chunk=4096 round=3 ===
+[chunk=4096 round=3] [stop=maxTokens prefill=2940tok new=1tok decode=0.00s tok/s=507.631 prefill=20.86s (140.9tok/s)] | prefill_counters chunks=1 tiles=1189 expert_misses=9371 bytes=15.44GB MB_per_chunk=15813.6 | rss_bytes=556253184
