@@ -112,7 +112,8 @@ import Testing
             "--model", "--prompt", "--messages-file", "--max-new", "--max-context",
             "--temperature", "--top-k", "--top-p", "--repetition-penalty",
             "--seed", "--stop", "--quiet", "--counters", "--expert-cache-slots",
-            "--prefill-chunk-tokens", "--kv-int8", "--verify", "--help",
+            "--expert-cache-direct", "--prefill-chunk-tokens", "--kv-int8",
+            "--verify", "--help",
         ]
         let words = Args.usage.split { $0.isWhitespace || $0 == "(" || $0 == ")" }
         let options = Set(words.map(String.init).filter { $0.hasPrefix("--") })
@@ -158,7 +159,9 @@ import Testing
     /// `precondition`s on the same list, so anything `parse` lets through that is
     /// not on it would trap the process rather than print an error.
     @Test func expertCacheSlotsRejectAnythingOffTheList() {
-        for value in ["7", "12", "0", "-16", "64", "sixteen"] {
+        // 64/128/256 joined the allowed list with the Phase 0 ceiling commit
+        // (8d76d2f); 63 and 300 stay off every list.
+        for value in ["7", "12", "0", "-16", "63", "300", "sixteen"] {
             #expect(throws: ArgsError.invalidValue(flag: "--expert-cache-slots",
                                                    value: value)) {
                 _ = try Args.parse([

@@ -93,16 +93,23 @@ enum PrefillChunkPlanner {
                              config: PrefillRuntimeConfig) -> [PrefillChunkSpan] {
         spans(tokenCount: tokenCount,
               startPosition: startPosition,
-              chunkTokens: config.chunkTokens)
+              chunkTokens: config.chunkTokens,
+              balanced: config.balancedChunking)
     }
 
     static func spans(tokenCount: Int,
                              startPosition: Int,
-                             chunkTokens: Int) -> [PrefillChunkSpan] {
+                             chunkTokens: Int,
+                             balanced: Bool = false) -> [PrefillChunkSpan] {
         precondition(tokenCount >= 0, "prefill tokenCount must be non-negative")
         precondition(startPosition >= 0, "prefill startPosition must be non-negative")
-        let chunk = max(1, min(chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
         guard tokenCount > 0 else { return [] }
+        let chunk = balanced
+            ? PrefillPlan.balancedChunk(
+                tokens: tokenCount,
+                cap: PrefillRuntimeConfig.maxChunkTokens,
+                plan: max(1, min(chunkTokens, PrefillRuntimeConfig.maxChunkTokens)))
+            : max(1, min(chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
 
         var spans: [PrefillChunkSpan] = []
         spans.reserveCapacity((tokenCount + chunk - 1) / chunk)
@@ -176,16 +183,23 @@ public struct PrefillRuntimeConfig: Sendable, Equatable {
 
     public let mode: Mode
     public let chunkTokens: Int
+    /// Shape the request's chunks with `PrefillPlan.balancedChunk` instead of
+    /// the fixed-size loop: a prompt that fits one chunk of the cap reads in
+    /// ONE chunk (rounded to 256), a longer one in equal chunks with a tail
+    /// of at least 40 % — never a stub. Off by default; the Phase 1 planner's
+    /// Auto path turns it on.
+    public let balancedChunking: Bool
 
-    private init(mode: Mode, chunkTokens: Int) {
+    private init(mode: Mode, chunkTokens: Int, balancedChunking: Bool) {
         self.mode = mode
         self.chunkTokens = chunkTokens
+        self.balancedChunking = balancedChunking
     }
 
     public var enabled: Bool { mode == .chunked }
 
     public static var off: PrefillRuntimeConfig {
-        PrefillRuntimeConfig(mode: .off, chunkTokens: 128)
+        PrefillRuntimeConfig(mode: .off, chunkTokens: 128, balancedChunking: false)
     }
 
     /// Prefill is chunked by default, at the configured ceiling of 1,024.
@@ -206,6 +220,15 @@ public struct PrefillRuntimeConfig: Sendable, Equatable {
     public static func production(chunkTokens: Int) -> PrefillRuntimeConfig {
         precondition(RuntimeConfiguration.allowedPrefillChunkTokens.contains(chunkTokens),
                      "unsupported prefill chunk size")
-        return PrefillRuntimeConfig(mode: .chunked, chunkTokens: chunkTokens)
+        return PrefillRuntimeConfig(mode: .chunked, chunkTokens: chunkTokens,
+                                    balancedChunking: false)
+    }
+
+    /// The Phase 1 planner's shape: fixed ceiling, balanced request spans.
+    public static func balanced(chunkTokens: Int) -> PrefillRuntimeConfig {
+        precondition(RuntimeConfiguration.allowedPrefillChunkTokens.contains(chunkTokens),
+                     "unsupported prefill chunk size")
+        return PrefillRuntimeConfig(mode: .chunked, chunkTokens: chunkTokens,
+                                    balancedChunking: true)
     }
 }
