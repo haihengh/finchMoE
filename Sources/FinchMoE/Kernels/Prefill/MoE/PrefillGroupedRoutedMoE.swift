@@ -348,6 +348,9 @@ final class PrefillGroupedRoutedMoE {
     private let batchedPhase1Int3PSO: MTLComputePipelineState
     private let batchedPhase1Int3SiluPSO: MTLComputePipelineState
     private let batchedDownInt3PSO: MTLComputePipelineState
+    /// Phase 3 tiled variants (int4 silu only), behind `FQ_PREFILL_MOE_TILED`.
+    private let tiledPhase1PSO: MTLComputePipelineState
+    private let tiledDownPSO: MTLComputePipelineState
     private let streamedArgEncoder: MTLArgumentEncoder
 
     func makeStreamedArgumentBuffer(device: MTLDevice,
@@ -387,6 +390,11 @@ final class PrefillGroupedRoutedMoE {
             constants: [MetalFunctionConstant(index: 77, value: .bool(true))])
         self.batchedDownInt3PSO = try context.pipeline(
             "prefill_grouped_routed_moe_batched_down_int3")
+        self.tiledPhase1PSO = try context.pipeline(
+            "prefill_grouped_routed_moe_tiled_phase1",
+            constants: [MetalFunctionConstant(index: 77, value: .bool(true))])
+        self.tiledDownPSO = try context.pipeline(
+            "prefill_grouped_routed_moe_tiled_down")
         guard let streamedFn = context.library.makeFunction(name: "prefill_grouped_routed_moe_batched_phase1") else {
             throw MetalError.missingFunction("prefill_grouped_routed_moe_batched_phase1")
         }
@@ -430,6 +438,11 @@ final class PrefillGroupedRoutedMoE {
         guard params.pairCount > 0,
               params.liveExpertCount == UInt32(binding.views.count),
               pairMicrobatchRows > 0 else { return 0 }
+        // Phase 3 tiled kernels, opt-in: one threadgroup per (expert, output
+        // block) with the packed weight tile dequantized once per K-step and
+        // reused across the expert's token rows — bit-identical math, far
+        // fewer redundant weight reads.
+        let useTiled = Self.tiledEnabled
         let phase1PSO: MTLComputePipelineState
         let downPSO: MTLComputePipelineState
         switch (activation, expertBits) {
@@ -446,8 +459,8 @@ final class PrefillGroupedRoutedMoE {
             phase1PSO = batchedPhase1Int3PSO
             downPSO = batchedDownInt3PSO
         case (.silu, _):
-            phase1PSO = batchedPhase1SiluPSO
-            downPSO = batchedDownPSO
+            phase1PSO = useTiled ? tiledPhase1PSO : batchedPhase1SiluPSO
+            downPSO = useTiled ? tiledDownPSO : batchedDownPSO
         case (_, _):
             phase1PSO = batchedPhase1PSO
             downPSO = batchedDownPSO
@@ -473,10 +486,19 @@ final class PrefillGroupedRoutedMoE {
                 for view in binding.views {
                     enc.useResource(view.buffer, usage: .read)
                 }
-                enc.dispatchThreads(MTLSize(width: Int(p.routedIntermediate),
-                                            height: Int(p.pairCount),
-                                            depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                if useTiled {
+                    let fBlocks = (Int(p.routedIntermediate) + 63) / 64
+                    let mBlocks = (Int(p.pairCount) + 7) / 8
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: fBlocks * Int(p.liveExpertCount) * mBlocks,
+                                height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 8, depth: 1))
+                } else {
+                    enc.dispatchThreads(MTLSize(width: Int(p.routedIntermediate),
+                                                height: Int(p.pairCount),
+                                                depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                }
                 enc.endEncoding()
             }
 
@@ -497,10 +519,19 @@ final class PrefillGroupedRoutedMoE {
                 for view in binding.views {
                     enc.useResource(view.buffer, usage: .read)
                 }
-                enc.dispatchThreads(MTLSize(width: Int(p.d),
-                                            height: Int(p.pairCount),
-                                            depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                if useTiled {
+                    let dBlocks = (Int(p.d) + 63) / 64
+                    let mBlocks = (Int(p.pairCount) + 7) / 8
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: dBlocks * Int(p.liveExpertCount) * mBlocks,
+                                height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 8, depth: 1))
+                } else {
+                    enc.dispatchThreads(MTLSize(width: Int(p.d),
+                                                height: Int(p.pairCount),
+                                                depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                }
                 enc.endEncoding()
             }
 
@@ -510,4 +541,10 @@ final class PrefillGroupedRoutedMoE {
         return microbatchCount
     }
 
+
+    /// `FQ_PREFILL_MOE_TILED=1`: route the (silu, int4) grouped MoE stage
+    /// through the Phase 3 tiled kernels instead of the scalar batched ones.
+    /// A/B knob; the tiled math is bit-identical by construction.
+    static let tiledEnabled =
+        ProcessInfo.processInfo.environment["FQ_PREFILL_MOE_TILED"] == "1"
 }
