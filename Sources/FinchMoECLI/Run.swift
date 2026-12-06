@@ -90,6 +90,7 @@ public func run(args: Args,
         let runtime = RuntimeConfiguration(
             expertCacheSlots: args.expertCacheSlots ?? RuntimeConfiguration.production.expertCacheSlots,
             directExpertCache: args.directExpertCache,
+            prefillAuto: args.prefillAuto,
             prefillChunkTokens: args.prefillChunkTokens,
             forceLogitsHead: !config.isPureGreedy || prefillLogitsDumpPath != nil,
             prefillTileDepth: args.prefillTileDepth,

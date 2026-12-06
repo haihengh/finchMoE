@@ -157,4 +157,29 @@ import Testing
         }
         #expect(covered == 8200)
     }
+
+    // MARK: auto — the per-request choice through the planner
+
+    @Test func spansAutoChoosesTheChunkAgainstTheTier() {
+        // 32K on the external warm tier: the model moves 1024 -> 4096, and
+        // the planner path reaches the same pick through the config.
+        let config = PrefillRuntimeConfig.auto(baselineChunkTokens: 1024)
+        let spans = PrefillChunkPlanner.spans(tokenCount: 32230,
+                                              startPosition: 0,
+                                              config: config,
+                                              tier: .externalWarm)
+        #expect(spans.count == 8)
+        #expect(spans.first?.tokenCount == 4096)
+        #expect(spans.map(\.tokenCount).reduce(0, +) == 32230)
+
+        // A small prompt on the fast tier: the model moves 1024 -> 4096
+        // (it saves ~2.5 s), and a prompt that fits one rounded chunk of the
+        // cap still reads in ONE span covering the whole prompt.
+        let small = PrefillChunkPlanner.spans(tokenCount: 2940,
+                                              startPosition: 0,
+                                              config: config,
+                                              tier: .internalWarm)
+        #expect(small.count == 1)
+        #expect(small.map(\.tokenCount).reduce(0, +) == 2940)
+    }
 }

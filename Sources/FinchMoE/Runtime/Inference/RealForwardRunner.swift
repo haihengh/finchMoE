@@ -503,7 +503,29 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 lay.pooledBlocks)
     }
     private var prefillChunkState = PrefillChunkCommitState()
-    private var prefillScratch: PrefillChunkScratchBuffers?
+    /// Prefill scratch, kept across requests in a small free list keyed on
+    /// the layout (see `ensurePrefillScratch(layout:)`). Two layouts at most,
+    /// so an Auto-shaped request sequence cannot pin scratch per chunk size.
+    private static let prefillScratchPoolCap = 2
+    private var prefillScratchPool: [(layout: PrefillChunkScratchLayout,
+                                      buffers: PrefillChunkScratchBuffers)] = []
+
+    /// The host tier the request planner prices against, probed from the
+    /// process rather than configured: the volume the install lives on and
+    /// whether the expert streamer bypasses the page cache
+    /// (`FINCHMOE_IO_NOCACHE=1`). The Phase 0 matrix measured all four
+    /// combinations; a later pass can split warm/cold from the live
+    /// read-latency histogram instead of the env flag.
+    private var currentPrefillTier: PrefillPlanTier {
+        let external = model.directoryURL.path.hasPrefix("/Volumes/")
+        let cold = ProcessInfo.processInfo.environment["FINCHMOE_IO_NOCACHE"] == "1"
+        switch (external, cold) {
+        case (false, false): return .internalWarm
+        case (false, true): return .internalCold
+        case (true, false): return .externalWarm
+        case (true, true): return .externalCold
+        }
+    }
 
     private static let rdadviseBoundedMissCap = 12
     private static let rdadviseBoundedMaxCallNanos: UInt64 = 250_000
@@ -1649,10 +1671,27 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         }
         decodePositionOffset = 0
 
-        let scratch = try ensurePrefillScratch(config: config)
         let spans = PrefillChunkPlanner.spans(tokenCount: tokens.count,
                                               startPosition: startPosition,
-                                              config: config)
+                                              config: config,
+                                              tier: currentPrefillTier)
+        if config.chunkChoice == .auto, let first = spans.first {
+            // The plan line a reader can grep: what Auto chose and why it
+            // could. `chunk` is the size every non-tail span uses; the tail
+            // is at least 40 % of it, so the number is the request's shape.
+            let line = "prefill_plan: auto chunk=\(first.tokenCount)"
+                + " spans=\(spans.count) tier=\(currentPrefillTier.name)"
+                + " baseline=\(config.chunkTokens)\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        // Per-request scratch at the request's actual chunk, not the
+        // configured maximum: the layout is sized on the largest span the
+        // request will run, which under balanced spans is the first.
+        let actualChunk = spans.first?.tokenCount ?? config.chunkTokens
+        let scratch = try ensurePrefillScratch(
+            layout: PrefillChunkScratchLayout(config: cfg,
+                                              chunkTokens: max(actualChunk, 1),
+                                              maxContext: maxContext))
         for (spanIndex, span) in spans.enumerated() {
             let lower = tokens.index(tokens.startIndex, offsetBy: span.tokenOffset)
             let upper = tokens.index(lower, offsetBy: span.tokenCount)
@@ -1738,15 +1777,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     }
 
     @discardableResult
-    private func ensurePrefillScratch(config: PrefillRuntimeConfig) throws -> PrefillChunkScratchBuffers {
-        let layout = PrefillChunkScratchLayout(config: cfg,
-                                               runtime: config,
-                                               maxContext: maxContext)
-        if let scratch = prefillScratch, scratch.layout == layout {
-            return scratch
+    private func ensurePrefillScratch(layout: PrefillChunkScratchLayout) throws -> PrefillChunkScratchBuffers {
+        // A small free list keyed on the layout: a run re-requesting its own
+        // shape reuses the allocation, a shape change evicts the oldest. At
+        // most two layouts stay alive, so a sequence of Auto-sized requests
+        // cannot pin one scratch per chunk size.
+        if let index = prefillScratchPool.firstIndex(where: { $0.layout == layout }) {
+            return prefillScratchPool[index].buffers
         }
         let scratch = try PrefillChunkScratchBuffers.allocate(device: ctx.device, layout: layout)
-        prefillScratch = scratch
+        prefillScratchPool.append((layout: layout, buffers: scratch))
+        if prefillScratchPool.count > Self.prefillScratchPoolCap {
+            prefillScratchPool.removeFirst()
+        }
         return scratch
     }
 

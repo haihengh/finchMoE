@@ -6,6 +6,9 @@ public enum RuntimeHeadPath: String, Codable, Sendable {
 public enum RuntimePrefillPolicy: String, Codable, Sendable {
     case off
     case chunked
+    /// Per-request: `PrefillPlan.choose` picks the chunk against the probed
+    /// host tier, and balanced spans shape the request. Phase 1.
+    case auto
 }
 
 public enum RuntimePrefillAttentionPath: String, Codable, Sendable {
@@ -96,6 +99,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
                 directExpertCache: Bool = false,
                 rdadvisePolicy: RDAdvicePolicyMode = .off,
                 prefillEnabled: Bool = true,
+                prefillAuto: Bool = false,
                 prefillChunkTokens: Int = RuntimeConfiguration.defaultPrefillChunkTokens,
                 prefillAttentionPath: RuntimePrefillAttentionPath = .fullTensorOps2DPreferred,
                 forceLogitsHead: Bool = false,
@@ -114,7 +118,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
         self.expertCachePolicy = expertCachePolicy
         self.directExpertCache = directExpertCache
         self.rdadvisePolicy = rdadvisePolicy
-        self.prefillPolicy = prefillEnabled ? .chunked : .off
+        self.prefillPolicy = prefillAuto ? .auto : (prefillEnabled ? .chunked : .off)
         self.prefillChunkTokens = prefillChunkTokens
         self.prefillAttentionPath = prefillAttentionPath
         self.headPath = forceLogitsHead ? .logits : .fusedRows
@@ -142,6 +146,8 @@ public struct RuntimeConfiguration: Sendable, Equatable {
             return .off
         case .chunked:
             return .production(chunkTokens: prefillChunkTokens)
+        case .auto:
+            return .auto(baselineChunkTokens: prefillChunkTokens)
         }
     }
     public var modelExpertCachePolicy: ExpertCachePolicy {
