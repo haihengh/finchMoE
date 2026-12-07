@@ -547,6 +547,260 @@ void attention_decode_combine(
 }
 
 // ============================================================================
+// Row-batched split-KV for chunked prefill.
+//
+// The chunked prefill dispatch used to run one split (pass 1 + pass 2) per
+// token row — two dispatches per row, per full-attention layer. At a 4K chunk
+// that is ~8K dispatches per layer, and it is the last per-token loop left in
+// prefill. These kernels put a row dimension on the grid instead: threadgroup
+// `tg` handles (row, q_head, chunk) of a batch and writes its partial slice at
+// `[row][q_head][chunk]`. The caller runs one pass 1 and one pass 2 for the
+// whole batch.
+//
+// The per-threadgroup body is the decode kernel's, instruction for
+// instruction, so a batch is bit-identical to the per-row dispatches it
+// replaces. A dense row's seq_len is `seq_base + row` (the row's position plus
+// one) and its chunk length follows from that; head dims and the chunk count
+// are function constants, as they are for decode. The chunk count is constant
+// across a batch by construction — the caller groups rows by
+// `chunkCount(seq_len)` — which is what lets it stay a function constant.
+//
+// No int8 K/V: chunked prefill rejects int8 storage before it reaches
+// attention (`chunked prefill attention requires FP16 KV`), so these kernels
+// carry only the fp16 timelines.
+// ============================================================================
+
+[[kernel, max_total_threads_per_threadgroup(kAttnThreads)]]
+void attention_decode_partial_rows(
+    device const half*  Q             [[buffer(0)]],   // [rows][num_q_heads][head_dim]
+    device const half*  K             [[buffer(1)]],
+    device const half*  V             [[buffer(2)]],
+    device       float* m_out         [[buffer(3)]],   // [rows][num_q_heads * num_chunks]
+    device       float* d_out         [[buffer(4)]],
+    device       float* o_out         [[buffer(5)]],   // [rows][num_q_heads * num_chunks * head_dim]
+    constant     uint&  head_dim      [[buffer(6)]],
+    constant     uint&  num_q_heads   [[buffer(7)]],
+    constant     uint&  num_kv_heads  [[buffer(8)]],
+    constant     uint&  seq_base      [[buffer(9)]],   // row 0's seq_len (position + 1)
+    constant     uint&  num_chunks    [[buffer(10)]],
+    constant     float& scale         [[buffer(11)]],
+    uint tg_id           [[threadgroup_position_in_grid]],
+    uint lid             [[thread_position_in_threadgroup]],
+    uint lsize           [[threads_per_threadgroup]],
+    uint simd_lane_id    [[thread_index_in_simdgroup]],
+    uint simd_group_id   [[simdgroup_index_in_threadgroup]],
+    uint simdgroups      [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float q_smem[kAttnMaxHeadDim];
+    threadgroup float reduce_scratch[kAttnMaxSimdGroups];
+    threadgroup float bcast;
+    const uint HD = attn_fc_head_dim(head_dim);
+    const uint NQ = attn_fc_num_q_heads(num_q_heads);
+    const uint NKV = attn_fc_num_kv_heads(num_kv_heads);
+    const uint NC = attn_fc_num_chunks(num_chunks);
+
+    const uint per_row = NQ * NC;
+    const uint row = tg_id / per_row;
+    const uint rem = tg_id % per_row;
+    const uint q_head = rem / NC;
+    const uint chunk  = rem % NC;
+
+    // Per-row geometry: the dense path splits `[0, seq_len)` into NC chunks,
+    // exactly as `encodeFull` does for that row alone.
+    const uint seq_len = seq_base + row;
+    const uint chunk_len = (seq_len + NC - 1) / NC;
+    const uint p_start = chunk * chunk_len;
+    uint p_end = p_start + chunk_len;
+    if (p_end > seq_len) { p_end = seq_len; }
+
+    const uint kv_head = q_head / (NQ / NKV);
+
+    device const half* Q_row = Q + uint(row * NQ + q_head) * HD;
+    for (uint i = lid; i < HD; i += lsize) {
+        q_smem[i] = float(Q_row[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint kPerThread = (kAttnMaxHeadDim + kAttnThreads - 1) / kAttnThreads;
+    float o_local[kPerThread];
+    for (uint k = 0; k < kPerThread; ++k) { o_local[k] = 0.0f; }
+
+    float m_run = -INFINITY;
+    float d_run = 0.0f;
+
+    for (uint p = p_start; p < p_end; ++p) {
+        device const half* K_row = K + (p * NKV + kv_head) * HD;
+        device const half* V_row = V + (p * NKV + kv_head) * HD;
+
+        float partial = 0.0f;
+        for (uint i = lid; i < HD; i += lsize) {
+            partial = fma(q_smem[i], float(K_row[i]), partial);
+        }
+        float s = block_reduce_sum(partial,
+                                   simd_lane_id, simd_group_id, simdgroups,
+                                   reduce_scratch, &bcast);
+        s *= attn_fc_scale(scale);
+
+        const float m_new = max(m_run, s);
+        const float alpha = attn_softmax_exp(m_run - m_new);
+        const float p_exp = attn_softmax_exp(s     - m_new);
+        d_run = d_run * alpha + p_exp;
+
+        uint slot = 0;
+        for (uint i = lid; i < HD; i += lsize) {
+            o_local[slot] = o_local[slot] * alpha + p_exp * float(V_row[i]);
+            slot += 1;
+        }
+        m_run = m_new;
+    }
+
+    const uint base = row * per_row + uint(q_head) * NC + chunk;
+    if (lid == 0) { m_out[base] = m_run; d_out[base] = d_run; }
+    device float* o_row = o_out + base * HD;
+    uint slot = 0;
+    for (uint i = lid; i < HD; i += lsize) {
+        o_row[i] = o_local[slot];
+        slot += 1;
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(kAttnThreads)]]
+void attention_decode_cells_partial_rows(
+    device const half*  Q             [[buffer(0)]],   // [rows][num_q_heads][head_dim]
+    device const half*  K             [[buffer(1)]],
+    device const half*  V             [[buffer(2)]],
+    device       float* m_out         [[buffer(3)]],   // [rows][num_q_heads * num_chunks]
+    device       float* d_out         [[buffer(4)]],
+    device       float* o_out         [[buffer(5)]],   // [rows][num_q_heads * num_chunks * head_dim]
+    device const uint*  cells         [[buffer(6)]],   // [rows][n_cells], ascending
+    constant     uint&  head_dim      [[buffer(7)]],
+    constant     uint&  num_q_heads   [[buffer(8)]],
+    constant     uint&  num_kv_heads  [[buffer(9)]],
+    constant     uint&  n_cells       [[buffer(10)]],
+    constant     uint&  num_chunks    [[buffer(11)]],
+    constant     float& scale         [[buffer(12)]],
+    uint tg_id           [[threadgroup_position_in_grid]],
+    uint lid             [[thread_position_in_threadgroup]],
+    uint lsize           [[threads_per_threadgroup]],
+    uint simd_lane_id    [[thread_index_in_simdgroup]],
+    uint simd_group_id   [[simdgroup_index_in_threadgroup]],
+    uint simdgroups      [[simdgroups_per_threadgroup]]
+) {
+    threadgroup float q_smem[kAttnMaxHeadDim];
+    threadgroup float reduce_scratch[kAttnMaxSimdGroups];
+    threadgroup float bcast;
+    const uint HD = attn_fc_head_dim(head_dim);
+    const uint NQ = attn_fc_num_q_heads(num_q_heads);
+    const uint NKV = attn_fc_num_kv_heads(num_kv_heads);
+    const uint NC = attn_fc_num_chunks(num_chunks);
+
+    const uint per_row = NQ * NC;
+    const uint row = tg_id / per_row;
+    const uint rem = tg_id % per_row;
+    const uint q_head = rem / NC;
+    const uint chunk  = rem % NC;
+
+    // The list, not the timeline, is chunked; `n_cells` is the same capacity
+    // for every row the caller batches (a row past the selection width always
+    // fills it exactly), so the split geometry is uniform.
+    const uint chunk_len = (n_cells + NC - 1) / NC;
+    const uint j_start = chunk * chunk_len;
+    uint j_end = j_start + chunk_len;
+    if (j_end > n_cells) { j_end = n_cells; }
+
+    const uint kv_head = q_head / (NQ / NKV);
+
+    device const half* Q_row = Q + uint(row * NQ + q_head) * HD;
+    for (uint i = lid; i < HD; i += lsize) {
+        q_smem[i] = float(Q_row[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint kPerThread = (kAttnMaxHeadDim + kAttnThreads - 1) / kAttnThreads;
+    float o_local[kPerThread];
+    for (uint k = 0; k < kPerThread; ++k) { o_local[k] = 0.0f; }
+
+    float m_run = -INFINITY;
+    float d_run = 0.0f;
+
+    device const uint* row_cells = cells + row * n_cells;
+    for (uint j = j_start; j < j_end; ++j) {
+        const uint p = row_cells[j];
+        device const half* K_row = K + (p * NKV + kv_head) * HD;
+        device const half* V_row = V + (p * NKV + kv_head) * HD;
+
+        float partial = 0.0f;
+        for (uint i = lid; i < HD; i += lsize) {
+            partial = fma(q_smem[i], float(K_row[i]), partial);
+        }
+        float s = block_reduce_sum(partial,
+                                   simd_lane_id, simd_group_id, simdgroups,
+                                   reduce_scratch, &bcast);
+        s *= attn_fc_scale(scale);
+
+        const float m_new = max(m_run, s);
+        const float alpha = attn_softmax_exp(m_run - m_new);
+        const float p_exp = attn_softmax_exp(s     - m_new);
+        d_run = d_run * alpha + p_exp;
+
+        uint slot = 0;
+        for (uint i = lid; i < HD; i += lsize) {
+            o_local[slot] = o_local[slot] * alpha + p_exp * float(V_row[i]);
+            slot += 1;
+        }
+        m_run = m_new;
+    }
+
+    const uint base = row * per_row + uint(q_head) * NC + chunk;
+    if (lid == 0) { m_out[base] = m_run; d_out[base] = d_run; }
+    device float* o_row = o_out + base * HD;
+    uint slot = 0;
+    for (uint i = lid; i < HD; i += lsize) {
+        o_row[i] = o_local[slot];
+        slot += 1;
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(kAttnThreads)]]
+void attention_decode_combine_rows(
+    device const float* m_in         [[buffer(0)]],    // [rows][num_q_heads * num_chunks]
+    device const float* d_in         [[buffer(1)]],
+    device const float* o_in         [[buffer(2)]],    // [rows][num_q_heads * num_chunks * head_dim]
+    device       half*  out          [[buffer(3)]],    // [rows][num_q_heads][head_dim]
+    constant     uint&  head_dim     [[buffer(4)]],
+    constant     uint&  num_chunks   [[buffer(5)]],
+    constant     uint&  num_q_heads  [[buffer(6)]],
+    uint tg_id           [[threadgroup_position_in_grid]],
+    uint lid             [[thread_position_in_threadgroup]],
+    uint lsize           [[threads_per_threadgroup]]
+) {
+    const uint HD = attn_fc_head_dim(head_dim);
+    const uint NC = attn_fc_num_chunks(num_chunks);
+    const uint NQ = attn_fc_num_q_heads(num_q_heads);
+    const uint row = tg_id / NQ;
+    const uint q_head = tg_id % NQ;
+    const uint base = row * NQ * NC + q_head * NC;
+    device const float* m_row  = m_in + base;
+    device const float* d_row  = d_in + base;
+    device const float* o_base = o_in + base * HD;
+
+    float m_glob = -INFINITY;
+    for (uint c = 0; c < NC; ++c) { m_glob = max(m_glob, m_row[c]); }
+    float D = 0.0f;
+    for (uint c = 0; c < NC; ++c) { D += d_row[c] * attn_softmax_exp(m_row[c] - m_glob); }
+    const float inv_d = (D > 0.0f) ? (1.0f / D) : 0.0f;
+
+    device half* out_row = out + uint(row * NQ + q_head) * HD;
+    for (uint i = lid; i < HD; i += lsize) {
+        float acc = 0.0f;
+        for (uint c = 0; c < NC; ++c) {
+            acc += o_base[c * HD + i] * attn_softmax_exp(m_row[c] - m_glob);
+        }
+        out_row[i] = half(acc * inv_d);
+    }
+}
+
+// ============================================================================
 // kv_quantize_int8_rows — the int8 KV storage writer.
 //
 // One threadgroup per row (a token's K or V row for one layer), eight

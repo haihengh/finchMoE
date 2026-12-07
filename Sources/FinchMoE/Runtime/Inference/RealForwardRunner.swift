@@ -5163,64 +5163,86 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             if qsaLayer != nil {
                 cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
             }
-            for row in 0..<t {
-                let pos = startPosition + row
-                if idxCapacity >= pos + 1 {
-                    attention.encodeFull(commandBuffer: cb,
-                                         q: scratch.q, qOffset: row * qDim * 2,
-                                         k: kBuf, kOffset: 0,
-                                         v: vBuf, vOffset: 0,
-                                         out: scratch.attentionOutput,
-                                         outOffset: row * qDim * 2,
-                                         headDim: UInt32(headDim),
-                                         numQHeads: UInt32(numQ),
-                                         numKVHeads: UInt32(numKV),
-                                         seqLen: UInt32(pos + 1),
-                                         scale: nil)   // rsqrt(head_dim)
-                } else {
-                    // The selection fills its width exactly, so the cell count
-                    // is `capacity` without reading back the kernel's counter.
-                    attention.encodeFullCells(
-                        commandBuffer: cb,
-                        q: scratch.q, qOffset: row * qDim * 2,
-                        k: kBuf, kOffset: 0,
-                        v: vBuf, vOffset: 0,
-                        cells: scratch.qwen38Cells,
-                        cellsOffset: row * idxCapacity * MemoryLayout<UInt32>.stride,
-                        out: scratch.attentionOutput, outOffset: row * qDim * 2,
-                        headDim: UInt32(headDim),
-                        numQHeads: UInt32(numQ),
-                        numKVHeads: UInt32(numKV),
-                        nCells: UInt32(idxCapacity),
-                        scale: nil)   // rsqrt(head_dim)
-                }
-                // A0c: the split-KV accumulator this row's merge folded — the
-                // per-chunk `(m, d)` from `attention_decode_partial`, which the
-                // combine turns into its weights. It is the one buffer in this
-                // path no other stage covers, and the one whose content depends
-                // on every row that ran before this one: a combine that folded a
-                // stale partial shows up here, a kernel that disagrees with
-                // itself on identical inputs does not.
-                //
-                // Hashed immediately after this row's two passes, so what lands
-                // in the dump is what this row saw before the next row rewrites
-                // the same region.
-                if rowHash != nil {
-                    let scratch = attention.splitScratchForDiagnostics
-                    // The row's live region is `numQHeads * numChunks`
-                    // floats from the base — the kernels index it
-                    // `q_head * NC + chunk` — and `NC` is the same
-                    // `chunkCount` the encoder used for this row.
-                    let mdBytes = numQ * Attention.chunkCount(effLen: pos + 1)
-                        * MemoryLayout<Float>.stride
-                    encodeRowHash(scratch.m, layer: L, stage: 14,
-                                  rowCount: 1, rowBase: pos,
-                                  rowStrideBytes: mdBytes, rowBytes: mdBytes,
-                                  into: cb)
-                    encodeRowHash(scratch.d, layer: L, stage: 15,
-                                  rowCount: 1, rowBase: pos,
-                                  rowStrideBytes: mdBytes, rowBytes: mdBytes,
-                                  into: cb)
+            if scratch.layout.attentionRowBatchRows > 0 {
+                // Phase 2's last per-token loop, batched: one split per row
+                // group instead of one per row. The kernels keep the decode
+                // body, so this is the same arithmetic with a row dimension on
+                // the grid (see `Attention.encodeFullRows`).
+                encodeQwen38PrefillAttentionRowBatches(
+                    commandBuffer: cb,
+                    attention: attention,
+                    scratch: scratch,
+                    kBuf: kBuf, vBuf: vBuf,
+                    startPosition: startPosition,
+                    tokenCount: t,
+                    idxCapacity: idxCapacity,
+                    layer: L,
+                    headDim: headDim,
+                    numQ: numQ,
+                    numKV: numKV,
+                    qDim: qDim)
+            } else {
+                for row in 0..<t {
+                    let pos = startPosition + row
+                    if idxCapacity >= pos + 1 {
+                        attention.encodeFull(commandBuffer: cb,
+                                             q: scratch.q, qOffset: row * qDim * 2,
+                                             k: kBuf, kOffset: 0,
+                                             v: vBuf, vOffset: 0,
+                                             out: scratch.attentionOutput,
+                                             outOffset: row * qDim * 2,
+                                             headDim: UInt32(headDim),
+                                             numQHeads: UInt32(numQ),
+                                             numKVHeads: UInt32(numKV),
+                                             seqLen: UInt32(pos + 1),
+                                             scale: nil)   // rsqrt(head_dim)
+                    } else {
+                        // The selection fills its width exactly, so the cell
+                        // count is `capacity` without reading back the
+                        // kernel's counter.
+                        attention.encodeFullCells(
+                            commandBuffer: cb,
+                            q: scratch.q, qOffset: row * qDim * 2,
+                            k: kBuf, kOffset: 0,
+                            v: vBuf, vOffset: 0,
+                            cells: scratch.qwen38Cells,
+                            cellsOffset: row * idxCapacity * MemoryLayout<UInt32>.stride,
+                            out: scratch.attentionOutput, outOffset: row * qDim * 2,
+                            headDim: UInt32(headDim),
+                            numQHeads: UInt32(numQ),
+                            numKVHeads: UInt32(numKV),
+                            nCells: UInt32(idxCapacity),
+                            scale: nil)   // rsqrt(head_dim)
+                    }
+                    // A0c: the split-KV accumulator this row's merge folded —
+                    // the per-chunk `(m, d)` from `attention_decode_partial`,
+                    // which the combine turns into its weights. It is the one
+                    // buffer in this path no other stage covers, and the one
+                    // whose content depends on every row that ran before this
+                    // one: a combine that folded a stale partial shows up here,
+                    // a kernel that disagrees with itself on identical inputs
+                    // does not.
+                    //
+                    // Hashed immediately after this row's two passes, so what
+                    // lands in the dump is what this row saw before the next row
+                    // rewrites the same region.
+                    if rowHash != nil {
+                        let splitScratch = attention.splitScratchForDiagnostics
+                        // The row's live region is `numQHeads * numChunks`
+                        // floats from the base — the kernels index it
+                        // `q_head * NC + chunk` — and `NC` is the same
+                        // `chunkCount` the encoder used for this row.
+                        let mdBytes = numQ * Attention.chunkCount(effLen: pos + 1)
+                            * MemoryLayout<Float>.stride
+                        encodeRowHash(splitScratch.m, layer: L, stage: 14,
+                                      rowCount: 1, rowBase: pos,
+                                      rowStrideBytes: mdBytes, rowBytes: mdBytes,
+                                      into: cb)
+                        encodeRowHash(splitScratch.d, layer: L, stage: 15,
+                                      rowCount: 1, rowBase: pos,
+                                      rowStrideBytes: mdBytes, rowBytes: mdBytes,
+                                      into: cb)
+                    }
                 }
             }
             if qsaLayer != nil {
@@ -5852,6 +5874,118 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             return nextCB
         }
         return cb
+    }
+
+    /// The Qwen 3.8 prefill attention rows, batched (Phase 2's last per-token
+    /// loop). Rows are grouped by `chunkCount`: the split geometry is a
+    /// function of the row's position, and the kernels take it as a function
+    /// constant, so a group shares one. The dense rows `[0, denseEnd)` attend
+    /// the timeline; the rest attend their QSA cell list (a different kernel,
+    /// and a contiguous row range). Each group is tiled to the scratch's
+    /// `attentionRowBatchRows`.
+    ///
+    /// The per-row split stays available behind `FQ_ATTN_ROW_BATCH=0` as the
+    /// A/B control.
+    private func encodeQwen38PrefillAttentionRowBatches(
+        commandBuffer cb: MTLCommandBuffer,
+        attention: Attention,
+        scratch: PrefillChunkScratchBuffers,
+        kBuf: MTLBuffer, vBuf: MTLBuffer,
+        startPosition: Int,
+        tokenCount t: Int,
+        idxCapacity: Int,
+        layer L: Int,
+        headDim: Int,
+        numQ: Int,
+        numKV: Int,
+        qDim: Int
+    ) {
+        let batch = scratch.layout.attentionRowBatchRows
+        guard batch > 0 else { return }
+        let qRowBytes = qDim * MemoryLayout<Float16>.stride
+        let mPartial = scratch.attentionMPartial
+        let dPartial = scratch.attentionDPartial
+        let oPartial = scratch.attentionOPartial
+
+        // A0c's row fingerprint, one batch at a time: the same per-row
+        // `numQHeads · numChunks` region the scalar path hashes, now at the
+        // batch layout's row stride (the combine indexes it `[row][head][chunk]`).
+        func hashPartials(numChunks: Int, rows: Int, firstRow: Int) {
+            guard rowHash != nil else { return }
+            let mdBytes = numQ * numChunks * MemoryLayout<Float>.stride
+            encodeRowHash(mPartial, layer: L, stage: 14,
+                          rowCount: rows, rowBase: startPosition + firstRow,
+                          rowStrideBytes: mdBytes, srcRowBase: 0,
+                          rowBytes: mdBytes, into: cb)
+            encodeRowHash(dPartial, layer: L, stage: 15,
+                          rowCount: rows, rowBase: startPosition + firstRow,
+                          rowStrideBytes: mdBytes, srcRowBase: 0,
+                          rowBytes: mdBytes, into: cb)
+        }
+
+        // Dense rows: `pos + 1 <= idxCapacity`. Rows 0..14 of the whole
+        // sequence each have their own `chunkCount` (1..15); every later row
+        // is 16, so in practice the first chunk has sixteen tiny groups and
+        // everything after it is one large group.
+        let denseEnd = min(t, max(0, idxCapacity - startPosition))
+        var r = 0
+        while r < denseEnd {
+            let numChunks = Attention.chunkCount(effLen: startPosition + r + 1)
+            var groupEnd = r + 1
+            while groupEnd < denseEnd,
+                  Attention.chunkCount(effLen: startPosition + groupEnd + 1) == numChunks {
+                groupEnd += 1
+            }
+            var g = r
+            while g < groupEnd {
+                let rows = min(batch, groupEnd - g)
+                attention.encodeFullRows(
+                    commandBuffer: cb,
+                    q: scratch.q, qOffset: g * qRowBytes,
+                    k: kBuf, v: vBuf,
+                    out: scratch.attentionOutput, outOffset: g * qRowBytes,
+                    rows: rows,
+                    seqBase: UInt32(startPosition + g + 1),
+                    mPartial: mPartial, dPartial: dPartial, oPartial: oPartial,
+                    headDim: UInt32(headDim),
+                    numQHeads: UInt32(numQ),
+                    numKVHeads: UInt32(numKV),
+                    numChunks: numChunks,
+                    scale: nil)   // rsqrt(head_dim)
+                hashPartials(numChunks: numChunks, rows: rows, firstRow: g)
+                g += rows
+            }
+            r = groupEnd
+        }
+
+        // Cells rows: everything at or past the selection width. The width is
+        // the same for every row and a row fills it exactly, so one chunking
+        // serves the whole range.
+        let cellsStart = max(0, idxCapacity - startPosition)
+        if cellsStart < t {
+            let numChunks = Attention.chunkCount(effLen: idxCapacity)
+            let cellsRowBytes = idxCapacity * MemoryLayout<UInt32>.stride
+            var g = cellsStart
+            while g < t {
+                let rows = min(batch, t - g)
+                attention.encodeFullCellsRows(
+                    commandBuffer: cb,
+                    q: scratch.q, qOffset: g * qRowBytes,
+                    k: kBuf, v: vBuf,
+                    cells: scratch.qwen38Cells, cellsOffset: g * cellsRowBytes,
+                    nCells: UInt32(idxCapacity),
+                    out: scratch.attentionOutput, outOffset: g * qRowBytes,
+                    rows: rows,
+                    mPartial: mPartial, dPartial: dPartial, oPartial: oPartial,
+                    headDim: UInt32(headDim),
+                    numQHeads: UInt32(numQ),
+                    numKVHeads: UInt32(numKV),
+                    numChunks: numChunks,
+                    scale: nil)   // rsqrt(head_dim)
+                hashPartials(numChunks: numChunks, rows: rows, firstRow: g)
+                g += rows
+            }
+        }
     }
 
     /// Qwen 3.8 Flash-Next hyper-connection mix stage — llama `build_hc_mix`

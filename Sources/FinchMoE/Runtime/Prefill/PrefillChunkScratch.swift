@@ -80,6 +80,14 @@ struct PrefillChunkScratchLayout: Sendable, Equatable {
     /// (`ceil(maxContext / r)`) because every complete block is scored on every
     /// row and the selection is what discards them.
     let qwen38IdxScoreElements: Int
+    /// Rows per batched attention dispatch (`Attention.rowBatchRows`), clamped
+    /// to the chunk. 0 restores the per-row split.
+    let attentionRowBatchRows: Int
+    /// The row-batched split-KV partials: `rows · numHeads · maxChunks` FP32
+    /// each for m and d, and `rows · numHeads · maxChunks · fullHeadDim` FP32
+    /// for o. Zero-sized (1 element) on other families.
+    let attentionBatchPartialElements: Int
+    let attentionBatchOPartialElements: Int
 
     /// `maxContext` is the runner's own context budget, not the config's — the
     /// only consumer is the QSA cell-list sizing, which is capped by it.
@@ -160,6 +168,12 @@ struct PrefillChunkScratchLayout: Sendable, Equatable {
             self.qwen38IdxQElements = self.chunkTokens * config.indexerNumHeads * idxDim
             self.qwen38IdxScoreElements = max((maxContext + config.indexerCompressRatio - 1)
                                                 / max(config.indexerCompressRatio, 1), 1)
+            self.attentionRowBatchRows = min(max(Attention.rowBatchRows, 0),
+                                             self.chunkTokens)
+            self.attentionBatchPartialElements = self.attentionRowBatchRows
+                * config.numHeads * Attention.rowBatchMaxChunks
+            self.attentionBatchOPartialElements = self.attentionBatchPartialElements
+                * config.fullHeadDim
         } else {
             self.qwen38PlaneElements = 1
             self.qwen38LowrankElements = 1
@@ -174,6 +188,9 @@ struct PrefillChunkScratchLayout: Sendable, Equatable {
             self.qwen38IdxQKProjElements = 1
             self.qwen38IdxQElements = 1
             self.qwen38IdxScoreElements = 1
+            self.attentionRowBatchRows = 0
+            self.attentionBatchPartialElements = 1
+            self.attentionBatchOPartialElements = 1
         }
     }
 
@@ -257,6 +274,8 @@ struct PrefillChunkScratchLayout: Sendable, Equatable {
             + qwenGBetaElements * MemoryLayout<Float>.stride
             + qwen38PleGateElements * MemoryLayout<Float>.stride
             + qwen38IdxScoreElements * MemoryLayout<Float>.stride
+            + (2 * attentionBatchPartialElements + attentionBatchOPartialElements)
+                * MemoryLayout<Float>.stride
     }
 
     var sharedMetadataBytes: Int {
@@ -330,6 +349,13 @@ struct PrefillChunkScratchBuffers {
     let qwen38IdxQKProj: MTLBuffer        // [T][(nHeads+nKV)·idxDim] fp16
     let qwen38IdxQ: MTLBuffer             // [T][nHeads·idxDim] fp16
     let qwen38IdxScore: MTLBuffer         // [maxBlocks] fp32, one row at a time
+    // Row-batched attention split-KV partials: [rows][numHeads][maxChunks]
+    // fp32 for m and d, and [rows][numHeads][maxChunks][fullHeadDim] for o.
+    // Freed with the chunk; sized for `attentionRowBatchRows`, which is 0 on
+    // families that do not take the batch path.
+    let attentionMPartial: MTLBuffer
+    let attentionDPartial: MTLBuffer
+    let attentionOPartial: MTLBuffer
 
     static func allocate(device: MTLDevice,
                          layout: PrefillChunkScratchLayout) throws -> PrefillChunkScratchBuffers {
@@ -445,6 +471,12 @@ struct PrefillChunkScratchBuffers {
             qwen38IdxQ: try privateBuffer(layout.qwen38IdxQElements,
                                           label: "prefill.qwen38IdxQ"),
             qwen38IdxScore: try privateFp32Buffer(layout.qwen38IdxScoreElements,
-                                                  label: "prefill.qwen38IdxScore"))
+                                                  label: "prefill.qwen38IdxScore"),
+            attentionMPartial: try privateFp32Buffer(layout.attentionBatchPartialElements,
+                                                     label: "prefill.attnRowsM"),
+            attentionDPartial: try privateFp32Buffer(layout.attentionBatchPartialElements,
+                                                     label: "prefill.attnRowsD"),
+            attentionOPartial: try privateFp32Buffer(layout.attentionBatchOPartialElements,
+                                                     label: "prefill.attnRowsO"))
     }
 }

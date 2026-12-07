@@ -351,6 +351,185 @@ final class Attention {
     }
 
 
+    /// Row-batched counterparts of `encodeFull` / `encodeFullCells` for the
+    /// chunked prefill: one pass-1 dispatch and one pass-2 dispatch for a
+    /// group of rows, instead of two per row.
+    ///
+    /// The per-threadgroup math is the decode kernels' (same body, same
+    /// accumulation order), so a batch is bit-identical to the per-row
+    /// dispatches it replaces. The caller groups rows by `numChunks` — the
+    /// split geometry is a function of the row's sequence length — and passes
+    /// the group's first row's sequence base. The partials go to the caller's
+    /// scratch at `[row][head][chunk]`, so the group needs
+    /// `rows · numQHeads · numChunks` floats (and `· head_dim` for the output
+    /// partials). `Attention.rowBatchMaxChunks` bounds that count for sizing.
+    ///
+    /// `q` and `out` point at the group's first row; rows are the compacted
+    /// `[row][numQHeads][headDim]` layout the prefill epilogue writes.
+    func encodeFullRows(commandBuffer: MTLCommandBuffer,
+                        q: MTLBuffer, qOffset: Int = 0,
+                        k: MTLBuffer, v: MTLBuffer,
+                        out: MTLBuffer, outOffset: Int = 0,
+                        rows: Int, seqBase: UInt32,
+                        mPartial: MTLBuffer, dPartial: MTLBuffer,
+                        oPartial: MTLBuffer,
+                        headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+                        numChunks: Int, scale: Float? = nil) {
+        precondition(rows > 0, "a row batch needs at least one row")
+        precondition(numQHeads % numKVHeads == 0,
+                     "numQHeads must be a multiple of numKVHeads for GQA")
+        precondition(Int(numQHeads) <= Self.maxQHeads && Int(headDim) <= Self.maxHeadDim,
+                     "row batch exceeds the split-KV scratch ceilings")
+        precondition((1...Self.maxChunks).contains(numChunks),
+                     "row batch chunk count \(numChunks) outside 1...\(Self.maxChunks)")
+        let pso = batchPipeline("attention_decode_partial_rows")
+        let sc = scale ?? Self.defaultScale(headDim: headDim)
+        let tgWidth = min(Self.threadsPerGroup, Int(pso.maxTotalThreadsPerThreadgroup))
+
+        guard let p1 = commandBuffer.makeComputeCommandEncoder() else { return }
+        p1.setComputePipelineState(pso)
+        p1.setBuffer(q, offset: qOffset, index: 0)
+        p1.setBuffer(k, offset: 0, index: 1)
+        p1.setBuffer(v, offset: 0, index: 2)
+        p1.setBuffer(mPartial, offset: 0, index: 3)
+        p1.setBuffer(dPartial, offset: 0, index: 4)
+        p1.setBuffer(oPartial, offset: 0, index: 5)
+        var hd = headDim, nq = numQHeads, nkv = numKVHeads
+        var sb = seqBase, nc = UInt32(numChunks), scv = sc
+        p1.setBytes(&hd,  length: MemoryLayout<UInt32>.size, index: 6)
+        p1.setBytes(&nq,  length: MemoryLayout<UInt32>.size, index: 7)
+        p1.setBytes(&nkv, length: MemoryLayout<UInt32>.size, index: 8)
+        p1.setBytes(&sb,  length: MemoryLayout<UInt32>.size, index: 9)
+        p1.setBytes(&nc,  length: MemoryLayout<UInt32>.size, index: 10)
+        p1.setBytes(&scv, length: MemoryLayout<Float>.size,  index: 11)
+        p1.dispatchThreadgroups(
+            MTLSize(width: rows * Int(numQHeads) * numChunks, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
+        // Same diagnostic barrier the per-row path offers — the batch scratch
+        // is one buffer shared by every row group, so this is the region the
+        // long-prefill nondeterminism note points at.
+        if Self.explicitSplitBarrier {
+            p1.memoryBarrier(scope: .buffers)
+        }
+        p1.endEncoding()
+
+        encodeBatchCombine(commandBuffer: commandBuffer,
+                           out: out, outOffset: outOffset,
+                           rows: rows, mPartial: mPartial, dPartial: dPartial,
+                           oPartial: oPartial, headDim: headDim,
+                           numQHeads: numQHeads, numChunks: numChunks)
+    }
+
+    /// Row-batched cells attention. All rows in the group share one cell-list
+    /// width `nCells` (a row past the selection width fills it exactly) and
+    /// `numChunks = chunkCount(nCells)`, so only the list base and the row's
+    /// Q/output slices vary. `cells` points at the group's first row.
+    func encodeFullCellsRows(commandBuffer: MTLCommandBuffer,
+                             q: MTLBuffer, qOffset: Int = 0,
+                             k: MTLBuffer, v: MTLBuffer,
+                             cells: MTLBuffer, cellsOffset: Int = 0,
+                             nCells: UInt32,
+                             out: MTLBuffer, outOffset: Int = 0,
+                             rows: Int,
+                             mPartial: MTLBuffer, dPartial: MTLBuffer,
+                             oPartial: MTLBuffer,
+                             headDim: UInt32, numQHeads: UInt32, numKVHeads: UInt32,
+                             numChunks: Int, scale: Float? = nil) {
+        precondition(rows > 0, "a row batch needs at least one row")
+        precondition(nCells > 0, "sparse full attention needs at least one selected cell")
+        precondition(numQHeads % numKVHeads == 0,
+                     "numQHeads must be a multiple of numKVHeads for GQA")
+        precondition(Int(numQHeads) <= Self.maxQHeads && Int(headDim) <= Self.maxHeadDim,
+                     "row batch exceeds the split-KV scratch ceilings")
+        precondition((1...Self.maxChunks).contains(numChunks),
+                     "row batch chunk count \(numChunks) outside 1...\(Self.maxChunks)")
+        let pso = batchPipeline("attention_decode_cells_partial_rows")
+        let sc = scale ?? Self.defaultScale(headDim: headDim)
+        let tgWidth = min(Self.threadsPerGroup, Int(pso.maxTotalThreadsPerThreadgroup))
+
+        guard let p1 = commandBuffer.makeComputeCommandEncoder() else { return }
+        p1.setComputePipelineState(pso)
+        p1.setBuffer(q, offset: qOffset, index: 0)
+        p1.setBuffer(k, offset: 0, index: 1)
+        p1.setBuffer(v, offset: 0, index: 2)
+        p1.setBuffer(mPartial, offset: 0, index: 3)
+        p1.setBuffer(dPartial, offset: 0, index: 4)
+        p1.setBuffer(oPartial, offset: 0, index: 5)
+        p1.setBuffer(cells, offset: cellsOffset, index: 6)
+        var hd = headDim, nq = numQHeads, nkv = numKVHeads
+        var ncl = nCells, nc = UInt32(numChunks), scv = sc
+        p1.setBytes(&hd,  length: MemoryLayout<UInt32>.size, index: 7)
+        p1.setBytes(&nq,  length: MemoryLayout<UInt32>.size, index: 8)
+        p1.setBytes(&nkv, length: MemoryLayout<UInt32>.size, index: 9)
+        p1.setBytes(&ncl, length: MemoryLayout<UInt32>.size, index: 10)
+        p1.setBytes(&nc,  length: MemoryLayout<UInt32>.size, index: 11)
+        p1.setBytes(&scv, length: MemoryLayout<Float>.size,  index: 12)
+        p1.dispatchThreadgroups(
+            MTLSize(width: rows * Int(numQHeads) * numChunks, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
+        if Self.explicitSplitBarrier {
+            p1.memoryBarrier(scope: .buffers)
+        }
+        p1.endEncoding()
+
+        encodeBatchCombine(commandBuffer: commandBuffer,
+                           out: out, outOffset: outOffset,
+                           rows: rows, mPartial: mPartial, dPartial: dPartial,
+                           oPartial: oPartial, headDim: headDim,
+                           numQHeads: numQHeads, numChunks: numChunks)
+    }
+
+    private func encodeBatchCombine(commandBuffer: MTLCommandBuffer,
+                                    out: MTLBuffer, outOffset: Int,
+                                    rows: Int,
+                                    mPartial: MTLBuffer, dPartial: MTLBuffer,
+                                    oPartial: MTLBuffer,
+                                    headDim: UInt32, numQHeads: UInt32,
+                                    numChunks: Int) {
+        let pso = batchPipeline("attention_decode_combine_rows")
+        guard let p2 = commandBuffer.makeComputeCommandEncoder() else { return }
+        p2.setComputePipelineState(pso)
+        p2.setBuffer(mPartial, offset: 0, index: 0)
+        p2.setBuffer(dPartial, offset: 0, index: 1)
+        p2.setBuffer(oPartial, offset: 0, index: 2)
+        p2.setBuffer(out, offset: outOffset, index: 3)
+        var hd = headDim, nc = UInt32(numChunks), nq = numQHeads
+        p2.setBytes(&hd, length: MemoryLayout<UInt32>.size, index: 4)
+        p2.setBytes(&nc, length: MemoryLayout<UInt32>.size, index: 5)
+        p2.setBytes(&nq, length: MemoryLayout<UInt32>.size, index: 6)
+        let tgWidth = min(Self.threadsPerGroup, Int(pso.maxTotalThreadsPerThreadgroup))
+        p2.dispatchThreadgroups(
+            MTLSize(width: rows * Int(numQHeads), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
+        p2.endEncoding()
+    }
+
+    /// The row-batch kernels need no function constants: their geometry is the
+    /// runtime-argument path `attn_fc_*` already takes for the Qwen 3.8 prefill
+    /// (`psoPartial`/`psoCombine` are unspecialized for that geometry too),
+    /// so one pipeline per kernel serves every chunk count.
+    private func batchPipeline(_ name: String) -> MTLComputePipelineState {
+        do {
+            return try ctx.pipeline(name)
+        } catch {
+            preconditionFailure("failed to build \(name): \(error)")
+        }
+    }
+
+    /// How many rows one batched attention dispatch covers. `FQ_ATTN_ROW_BATCH`
+    /// overrides it; 0 restores the per-row split (the A/B control). Bounded
+    /// by the prefill scratch's row batch: 256 rows is 64–96 MiB of partials on
+    /// Qwen 3.8/Qwen 4, and the caller tiles a longer chunk into batches of it.
+    static let rowBatchRows: Int = {
+        let raw = ProcessInfo.processInfo.environment["FQ_ATTN_ROW_BATCH"]
+        let parsed = raw.flatMap(Int.init) ?? 256
+        return max(0, parsed)
+    }()
+
+    /// The largest chunk split a batched row can have: `chunkCount`'s ceiling
+    /// for full attention. The batch scratch is sized from it.
+    static var rowBatchMaxChunks: Int { defaultFullChunks }
+
     /// Two-pass split-KV (Flash-Decoding) dispatch shared by SWA and full
     /// attention — they differ only by `kvStart`. Pass 1 fans the head's
     /// `[kvStart, seqLen)` range across `chunkCount` threadgroups per head;
