@@ -58,6 +58,12 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     public static let scratchAlignment = 2 * 1024 * 1024
     public static var cachePolicyDefault: ExpertCachePolicy { .lfu }
 
+    /// `FINCHMOE_IO_NOCACHE=1`: force `F_NOCACHE` on every read of this
+    /// streamer, the A/B control for the prefill-scoped bypass documented at
+    /// `executeExpertCachePlan`.
+    static let forceNoCache =
+        ProcessInfo.processInfo.environment["FINCHMOE_IO_NOCACHE"] == "1"
+
     /// Words per miss in the read-split scratch: 16 `UInt64`s = 128 bytes, one
     /// Apple Silicon cache line. Each miss gets its own line so that the threads
     /// of a fan-out storing their entry and exit stamps are not also contending
@@ -257,25 +263,12 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         guard openedFD >= 0 else {
             throw StreamerError.openFailed(path: layout.path, errno: errno)
         }
-        // `F_NOCACHE` -- measured on the engine, and it loses. Replaying this
-        // streamer's exact pread sequence offline says bypassing the buffer
-        // cache is worth 42-61 ms/step -- a fifth to a quarter of the engine's
-        // own read window -- on identical offsets at identical depth,
-        // interleaved and run in both orders. On the engine it costs instead:
-        // 225.4 -> 261.0 ms/step of `io`, -12% tok/s, reproduced in both orders
-        // with identical token IDs.
-        //
-        // The offline harness is what is wrong, and the trace says how. 41.7%
-        // of this streamer's reads are repeats of a (layer, expert) pair
-        // already read during the run, but the *median* reuse distance is 3.97
-        // GiB and not one repeat lands within 512 MiB -- so the harness's ten
-        // recycling destination pages were holding reuse the engine's cache
-        // cannot, and bypassing threw away a hit rate the engine actually has.
-        // Worth re-testing only if the reuse distance ever shortens.
-        //
-        // Kept, off by default, as the falsifier for that claim rather than as
-        // a knob anyone should turn on.
-        if ProcessInfo.processInfo.environment["FINCHMOE_IO_NOCACHE"] == "1",
+        // `F_NOCACHE` as a process-wide A/B control (`FINCHMOE_IO_NOCACHE=1`).
+        // The shipping behaviour is per call: the prefill path passes
+        // `noCache: true` (its stream has no reuse inside a run and the churn
+        // evicts decode's working set), while decode keeps the page cache,
+        // where bypassing measured −12 % tok/s. See `executeExpertCachePlan`.
+        if Self.forceNoCache,
            fcntl(openedFD, F_NOCACHE, 1) != 0 {
             throw StreamerError.openFailed(path: layout.path, errno: errno)
         }
@@ -409,15 +402,17 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         return (slotBuffers[slot], 0, layout.expertStride)
     }
 
-    public func loadExpertsCached(experts: [Int]) throws
+    public func loadExpertsCached(experts: [Int], noCache: Bool = false) throws
         -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
-        try executeExpertCachePlan(planExpertsCached(experts: experts))
+        try executeExpertCachePlan(planExpertsCached(experts: experts),
+                                   noCache: noCache)
     }
 
     /// Read every expert on every call, with no cross-call cache retention.
-    public func loadExpertsDirect(experts: [Int]) throws
+    public func loadExpertsDirect(experts: [Int], noCache: Bool = false) throws
         -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
-        try executeExpertCachePlan(planExpertsDirect(experts: experts))
+        try executeExpertCachePlan(planExpertsDirect(experts: experts),
+                                   noCache: noCache)
     }
 
     public func planExpertsCached(experts: [Int],
@@ -594,8 +589,24 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     /// quoted against its own denominator rather than against `misses`.
     public private(set) var lastReadLatencyCount: UInt64 = 0
 
-    public func executeExpertCachePlan(_ plan: ExpertCachePlan) throws
+    /// `noCache`: bypass the OS page cache for this call's reads.
+    ///
+    /// The prefill path sets it: its expert stream has no reuse inside the run
+    /// (41.7 % of reads repeat a (layer, expert) pair, but the median reuse
+    /// distance is 3.97 GiB — no repeat lands within 512 MiB), so the page
+    /// cache is pure churn that evicts decode's working set. Bypassing it is
+    /// worth −31 % prefill wall on the external tier and −7 % on the internal
+    /// one, interleaved. Decode keeps the cache: bypassing there costs −12 %
+    /// tok/s, measured on the engine. `FINCHMOE_IO_NOCACHE=1` forces it on
+    /// every read as the A/B control (set on the fd at open).
+    public func executeExpertCachePlan(_ plan: ExpertCachePlan,
+                                       noCache: Bool = false) throws
         -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
+        // Best-effort: a failed hint must not fail the prefill it is trying to
+        // speed up. The fd is valid, so this is not expected to fail.
+        let restoreFCache = noCache && !Self.forceNoCache
+        if restoreFCache { _ = fcntl(fd, F_NOCACHE, 1) }
+        defer { if restoreFCache { _ = fcntl(fd, F_NOCACHE, 0) } }
         precondition(plan.experts.count <= slotCount,
                      "expert cache plan exceeds slot count")
         precondition(plan.assignedSlots.count == plan.experts.count,

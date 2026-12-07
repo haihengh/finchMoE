@@ -245,7 +245,8 @@ public struct PrefillStreamedTileBinding: Sendable, Equatable {
                                            tileIndex: Int,
                                            routes: PrefillMoEGroupedRoutes,
                                            plannedFetch: RoutedExpertFetchPlan? = nil,
-                                           avoidingSlots: Set<Int> = []) async throws
+                                           avoidingSlots: Set<Int> = [],
+                                           noCache: Bool = false) async throws
         -> PrefillStreamedTileFetchResult {
         let expertIDs = try expertIDs(forTile: tileIndex, routes: routes)
         let plan = try plannedFetch ?? model.planRoutedExpertsCached(layer: layer,
@@ -262,14 +263,16 @@ public struct PrefillStreamedTileBinding: Sendable, Equatable {
                 throw PrefillGroupedRoutedMoEError.invalidStreamedTileBinding(
                     "preplanned fetch does not match tile \(tileIndex)")
             }
-            views = try await model.fetchRoutedExperts(plan: plan)
+            views = try await model.fetchRoutedExperts(plan: plan, noCache: noCache)
             usedPlannedFetch = true
             plannedHits = plan.hits
             plannedMissIndices = plan.misses
             plannedAssignedSlots = plan.assignedSlots
             plannedMissSlots = plan.misses.map { plan.assignedSlots[$0] }
         } else {
-            views = try await model.fetchRoutedExperts(layer: layer, experts: expertIDs)
+            views = try await model.fetchRoutedExperts(layer: layer,
+                                                       experts: expertIDs,
+                                                       noCache: noCache)
             usedPlannedFetch = false
             plannedHits = 0
             plannedMissIndices = []

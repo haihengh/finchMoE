@@ -510,6 +510,27 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     private var prefillScratchPool: [(layout: PrefillChunkScratchLayout,
                                       buffers: PrefillChunkScratchBuffers)] = []
 
+    /// Prefill bypasses the page cache for its expert reads by default: the
+    /// stream has no reuse inside a run and its churn evicts decode's working
+    /// set (see `PreadExpertStreamer.executeExpertCachePlan`). `FQ_PREFILL_NOCACHE=0`
+    /// restores the cached prefill as the A/B control — it also lets the
+    /// prefill warm the pages decode's first steps read.
+    static let prefillNoCache =
+        ProcessInfo.processInfo.environment["FQ_PREFILL_NOCACHE"] != "0"
+
+    /// Below this many tokens a prefill keeps the page cache. A resumed
+    /// follow-up suffix re-reads experts the previous turn just cached, so
+    /// bypassing there costs: at a 256-token floor a 21-token follow-up went
+    /// 0.47 → 1.65 s because turn 1 had bypassed. Two default chunks (2,048)
+    /// keeps the first turn of a short conversation warm and still bypasses
+    /// every long prompt (`FQ_PREFILL_NOCACHE_MIN` overrides).
+    static let prefillNoCacheMinTokens =
+        ProcessInfo.processInfo.environment["FQ_PREFILL_NOCACHE_MIN"]
+            .flatMap(Int.init) ?? 2_048
+
+    /// The per-request decision, set for the duration of `prefillChunked`.
+    private var prefillNoCacheActive = false
+
     /// The host tier the request planner prices against, probed from the
     /// process rather than configured: the volume the install lives on and
     /// whether the expert streamer bypasses the page cache
@@ -1643,6 +1664,14 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         guard !tokens.isEmpty else {
             return PrefillResult(newPosition: startPosition, seed: .logitsWritten)
         }
+        // Long prefills stream with no reuse and bypass the page cache; short
+        // ones (a resumed suffix) keep it, because the previous turn's reads
+        // are still cached and are exactly what this suffix re-reads.
+        let bypassPageCache = Self.prefillNoCache
+            && tokens.count >= Self.prefillNoCacheMinTokens
+        let previousNoCache = prefillNoCacheActive
+        prefillNoCacheActive = bypassPageCache
+        defer { prefillNoCacheActive = previousNoCache }
         if let multimodal {
             try validateMultimodal(multimodal, tokenCount: tokens.count)
             guard startPosition == 0 else {
@@ -2356,7 +2385,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                             tileIndex: tileIndex,
                             routes: routes,
                             plannedFetch: plannedFetch,
-                            avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)))
+                            avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)),
+                            noCache: prefillNoCacheActive)
                         try fetch.binding.validateCoversPairs(routes.sortedPairs,
                                                               pairStart: Int(tile.pairStart),
                                                               pairCount: Int(tile.pairCount))
@@ -3507,7 +3537,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 tileIndex: tileIndex,
                 routes: routes,
                 plannedFetch: plannedFetch,
-                avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)))
+                avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)),
+                noCache: prefillNoCacheActive)
             try fetch.binding.validateCoversPairs(routes.sortedPairs,
                                                   pairStart: Int(tile.pairStart),
                                                   pairCount: Int(tile.pairCount))
@@ -5765,7 +5796,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 tileIndex: tileIndex,
                 routes: routes,
                 plannedFetch: plannedFetch,
-                avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)))
+                avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)),
+                noCache: prefillNoCacheActive)
             try fetch.binding.validateCoversPairs(routes.sortedPairs,
                                                   pairStart: Int(tile.pairStart),
                                                   pairCount: Int(tile.pairCount))

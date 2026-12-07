@@ -136,7 +136,8 @@ extension Model {
         return streamer.adviseExpertCachePlanMisses(plan.cachePlan)
     }
 
-    public func fetchRoutedExperts(plan: RoutedExpertFetchPlan) async throws -> [TensorView] {
+    public func fetchRoutedExperts(plan: RoutedExpertFetchPlan,
+                                   noCache: Bool = false) async throws -> [TensorView] {
         try ensureLayerOpened(plan.layer)
         let streamer = streamersQueue.sync { streamersBox.streamers[plan.layer]! }
         // Hoisted out of the closure: capturing `self` there would capture the
@@ -150,7 +151,8 @@ extension Model {
             DispatchQueue.global(qos: .userInitiated).async {
                 let entered = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 do {
-                    let buffers = try streamer.executeExpertCachePlan(plan.cachePlan)
+                    let buffers = try streamer.executeExpertCachePlan(plan.cachePlan,
+                                                                      noCache: noCache)
                     box.ioDispatchNanos &+= entered &- dispatched
                     box.ioReadNanos &+= streamer.lastReadNanos
                     box.ioTailNanos &+= streamer.lastTailNanos
@@ -175,7 +177,8 @@ extension Model {
 
     public func fetchRoutedExperts(layer: Int,
                                    experts: [Int],
-                                   direct: Bool = false) async throws -> [TensorView] {
+                                   direct: Bool = false,
+                                   noCache: Bool = false) async throws -> [TensorView] {
         try ensureLayerOpened(layer)
         let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
         let box = streamersBox
@@ -185,8 +188,8 @@ extension Model {
                 let entered = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 do {
                     let buffers = direct
-                        ? try streamer.loadExpertsDirect(experts: experts)
-                        : try streamer.loadExpertsCached(experts: experts)
+                        ? try streamer.loadExpertsDirect(experts: experts, noCache: noCache)
+                        : try streamer.loadExpertsCached(experts: experts, noCache: noCache)
                     box.ioDispatchNanos &+= entered &- dispatched
                     box.ioReadNanos &+= streamer.lastReadNanos
                     box.ioTailNanos &+= streamer.lastTailNanos
