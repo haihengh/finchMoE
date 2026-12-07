@@ -10,25 +10,30 @@ extension PrefillGroupedRoutedMoETests {
     activation: SharedExpertActivation,
     expertBits: Int = 4,
     dimension: Int = 64,
-    intermediate: Int = 64
+    intermediate: Int = 64,
+    expertSortKeys: [UInt64]? = nil,
+    customPairs: [PrefillTokenExpertPair]? = nil,
+    microbatchRows: Int = 4
   ) throws -> Int {
     let d = dimension
     let f = intermediate
-    let rows = 3
-    let topK = 2
+    let pairs = customPairs ?? [
+      Self.pair(token: 0, expert: 2, rank: 0),
+      Self.pair(token: 0, expert: 0, rank: 1),
+      Self.pair(token: 1, expert: 1, rank: 0),
+      Self.pair(token: 1, expert: 2, rank: 1),
+      Self.pair(token: 2, expert: 0, rank: 0),
+      Self.pair(token: 2, expert: 1, rank: 1),
+    ]
+    let rows = pairs.map { Int($0.token) }.max().map { $0 + 1 } ?? 1
+    let topK = pairs.map { Int($0.rank) }.max().map { $0 + 1 } ?? 1
     let routes = try PrefillMoEGrouping.groupTokenExpertPairs(
-      [
-        Self.pair(token: 0, expert: 2, rank: 0),
-        Self.pair(token: 0, expert: 0, rank: 1),
-        Self.pair(token: 1, expert: 1, rank: 0),
-        Self.pair(token: 1, expert: 2, rank: 1),
-        Self.pair(token: 2, expert: 0, rank: 0),
-        Self.pair(token: 2, expert: 1, rank: 1),
-      ],
+      pairs,
       queryCount: rows,
       topK: topK,
       numExperts: 16,
-      tileExpertCount: 16)
+      tileExpertCount: 16,
+      expertSortKeys: expertSortKeys)
     let pool = Self.makeSyntheticExpertPool(numExperts: 16, d: d, f: f,
                                             bits: expertBits)
     let hidden = (0..<(rows * d)).map { i in
@@ -56,10 +61,10 @@ extension PrefillGroupedRoutedMoETests {
         ctx.device,
         halves: [Float16](repeating: -77, count: rows * topK * d)),
       let activationScratch = ctx.device.makeBuffer(
-        length: 3 * 4 * f * MemoryLayout<Float16>.stride,
+        length: 3 * microbatchRows * f * MemoryLayout<Float16>.stride,
         options: .storageModePrivate),
       let downScratch = ctx.device.makeBuffer(
-        length: 4 * d * MemoryLayout<Float16>.stride,
+        length: microbatchRows * d * MemoryLayout<Float16>.stride,
         options: .storageModePrivate),
       let commandBuffer = ctx.queue.makeCommandBuffer()
     else {
@@ -96,7 +101,8 @@ extension PrefillGroupedRoutedMoETests {
       argumentBuffer: argumentBuffer,
       binding: binding,
       params: params,
-      pairMicrobatchRows: 4,
+      tilePairRanges: routes.pairRanges(forExpertIDs: expertIDs),
+      pairMicrobatchRows: microbatchRows,
       activation: activation,
       expertBits: expertBits)
 
@@ -108,7 +114,7 @@ extension PrefillGroupedRoutedMoETests {
     let maxAbsoluteError = zip(actual, expected).reduce(Float(0)) {
       max($0, abs(Float($1.0) - Float($1.1)))
     }
-    #expect(microbatches == 2)
+    #expect(microbatches == (routes.sortedPairs.count + microbatchRows - 1) / microbatchRows)
     #expect(maxAbsoluteError <= 0.0015, "maxAbsoluteError=\(maxAbsoluteError)")
     #expect(binding.views.allSatisfy { $0.offset > 0 })
     return microbatches
@@ -122,6 +128,32 @@ extension PrefillGroupedRoutedMoETests {
     // The Qwen 3.6 routed-expert activation: the silu phase-1 variant built
     // with FC_PREFILL_MOE_ACT_SILU (index 77).
     _ = try Self.runStreamedBatched(activation: .silu)
+  }
+
+  /// The streamed prefill sorts pairs by the experts' physical offsets, not by
+  /// id. The tiled path used to binary-search the pair array by expert id,
+  /// which found empty ranges in that order; its kernels now take the ranges
+  /// from the grouping. This is the sorted-by-offset case.
+  @Test func streamedBatchedSiluWithPhysicalOffsetSort() throws {
+    // Keys descending in expert id: the pair order is experts 2, 1, 0.
+    let keys = (0..<16).map { UInt64(15 - $0) }
+    _ = try Self.runStreamedBatched(activation: .silu, expertSortKeys: keys)
+  }
+
+  /// The real streamed shape: an expert's range can exceed one 8-row
+  /// m-block (16 rows here, two full blocks), and a 32-pair microbatch can
+  /// hold two experts' ranges. The base test only ever had ≤2 rows/expert.
+  @Test func streamedBatchedSiluSkewedMicrobatch() throws {
+    var pairs: [PrefillTokenExpertPair] = []
+    for token in 0..<16 {
+      for rank in 0..<8 {
+        pairs.append(Self.pair(token: UInt32(token), expert: UInt32(rank),
+                               rank: UInt32(rank)))
+      }
+    }
+    _ = try Self.runStreamedBatched(activation: .silu,
+                                    customPairs: pairs,
+                                    microbatchRows: 32)
   }
 
   @Test func int3BatchedMatchesReferenceAcrossPartialMicrobatch() throws {

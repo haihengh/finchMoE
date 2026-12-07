@@ -10,6 +10,9 @@ enum PrefillGroupedRoutedMoEBufferIndex {
     static let downScratch = 8
     static let expertArgumentState = 9
     static let params = 10
+    /// Tiled path only: per-slot `(start, end)` pair ranges within the current
+    /// microbatch. See `PrefillMoEGroupedRoutes.pairRanges(forExpertIDs:)`.
+    static let tilePairRanges = 11
 }
 
 struct PrefillGroupedRoutedMoEStreamedMetadataBuffers {
@@ -432,6 +435,7 @@ final class PrefillGroupedRoutedMoE {
                                       argumentBuffer: PrefillStreamedTileArgumentBuffer,
                                       binding: PrefillStreamedTileBinding,
                                       params: PrefillGroupedRoutedMoEStreamedParams,
+                                      tilePairRanges: [SIMD2<UInt32>]? = nil,
                                       pairMicrobatchRows: Int = 32,
                                       activation: SharedExpertActivation = .gelu,
                                       expertBits: Int = 4) -> Int {
@@ -443,6 +447,10 @@ final class PrefillGroupedRoutedMoE {
         // reused across the expert's token rows — bit-identical math, far
         // fewer redundant weight reads.
         let useTiled = Self.tiledEnabled
+        if useTiled {
+            precondition(tilePairRanges?.count == binding.views.count,
+                         "the tiled path needs one pair range per bound expert")
+        }
         let phase1PSO: MTLComputePipelineState
         let downPSO: MTLComputePipelineState
         switch (activation, expertBits) {
@@ -472,6 +480,22 @@ final class PrefillGroupedRoutedMoE {
             p.pairStart = params.pairStart + consumed
             p.pairCount = min(UInt32(pairMicrobatchRows), params.pairCount - consumed)
 
+            // The tiled kernels index their slot's pair range directly. Clamp
+            // the tile's global range to this microbatch; a slot with no pairs
+            // in the slice gets (0, 0) and returns immediately.
+            var localRanges: [SIMD2<UInt32>] = []
+            if useTiled, let tilePairRanges {
+                let mbStart = Int(p.pairStart)
+                let mbEnd = mbStart + Int(p.pairCount)
+                localRanges = tilePairRanges.map { range in
+                    let start = max(Int(range.x), mbStart)
+                    let end = min(Int(range.y), mbEnd)
+                    return start < end
+                        ? SIMD2<UInt32>(UInt32(start - mbStart), UInt32(end - mbStart))
+                        : SIMD2<UInt32>(0, 0)
+                }
+            }
+
             if let enc = commandBuffer.makeComputeCommandEncoder() {
                 enc.setComputePipelineState(phase1PSO)
                 enc.setBuffer(hidden, offset: hiddenOffset, index: PrefillGroupedRoutedMoEBufferIndex.hidden)
@@ -487,6 +511,11 @@ final class PrefillGroupedRoutedMoE {
                     enc.useResource(view.buffer, usage: .read)
                 }
                 if useTiled {
+                    localRanges.withUnsafeBytes { raw in
+                        enc.setBytes(raw.baseAddress!,
+                                     length: raw.count,
+                                     index: PrefillGroupedRoutedMoEBufferIndex.tilePairRanges)
+                    }
                     let fBlocks = (Int(p.routedIntermediate) + 63) / 64
                     let mBlocks = (Int(p.pairCount) + 7) / 8
                     enc.dispatchThreadgroups(
@@ -520,6 +549,11 @@ final class PrefillGroupedRoutedMoE {
                     enc.useResource(view.buffer, usage: .read)
                 }
                 if useTiled {
+                    localRanges.withUnsafeBytes { raw in
+                        enc.setBytes(raw.baseAddress!,
+                                     length: raw.count,
+                                     index: PrefillGroupedRoutedMoEBufferIndex.tilePairRanges)
+                    }
                     let dBlocks = (Int(p.d) + 63) / 64
                     let mBlocks = (Int(p.pairCount) + 7) / 8
                     enc.dispatchThreadgroups(

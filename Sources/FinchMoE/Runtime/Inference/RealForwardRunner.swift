@@ -2391,6 +2391,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                             argumentBuffer: argumentBuffer,
                             binding: fetch.binding,
                             params: streamedParams,
+                            tilePairRanges: routes.pairRanges(forExpertIDs: expertIDs),
                             pairMicrobatchRows: scratch.layout.routedPairMicrobatchRows,
                             expertBits: model.routedExpertWeightBits)
                         tileCB.commit()
@@ -3541,6 +3542,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 argumentBuffer: argumentBuffer,
                 binding: fetch.binding,
                 params: streamedParams,
+                tilePairRanges: routes.pairRanges(forExpertIDs: expertIDs),
                 pairMicrobatchRows: scratch.layout.routedPairMicrobatchRows,
                 activation: .silu,
                 expertBits: model.routedExpertWeightBits)
@@ -5798,6 +5800,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 argumentBuffer: argumentBuffer,
                 binding: fetch.binding,
                 params: streamedParams,
+                tilePairRanges: routes.pairRanges(forExpertIDs: expertIDs),
                 pairMicrobatchRows: scratch.layout.routedPairMicrobatchRows,
                 activation: .silu,
                 expertBits: model.routedExpertWeightBits)
