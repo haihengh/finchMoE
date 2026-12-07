@@ -38,7 +38,55 @@ import Metal
 /// the next `headsPerNgram` the trigrams, and the gathered vector is
 /// head-major (`[head][rowDim]`, 16 × 160 = 2560) because `ggml_get_rows`
 /// lays the head dimension out slowest (`:1114-1117`).
+/// A bounded LRU of raw on-disk PLE rows, keyed by absolute row id — the
+/// Phase 4 fix for the gather's disk cost. The traces (FQ_PLE_TRACE) showed
+/// the row working set of realistic repeated-text prompts is ~35K unique
+/// rows (~11 MB) and an LRU hits 75-93% of requests on the 8K/32K corpus:
+/// hits decode from RAM, misses keep today's exact serial pread pattern, so
+/// the expert streamer sees an unchanged disk sequence.
+///
+/// Lazy-LRU (amortized O(1)): the dictionary holds each row's bytes and its
+/// latest stamp; the queue records access stamps; eviction pops stale
+/// queue entries until the head stamp matches the dictionary's.
+final class PLERowCache {
+    struct Entry {
+        let bytes: Data
+        let stamp: UInt64
+    }
+    private var entries: [Int: Entry] = [:]
+    private var queue: [(key: Int, stamp: UInt64)] = []
+    private var stamp: UInt64 = 0
+    let capacity: Int
+
+    init(capacity: Int) {
+        self.capacity = capacity
+    }
+
+    subscript(row: Int) -> Data? {
+        get { entries[row]?.bytes }
+        set {
+            guard let newValue else { return }
+            stamp &+= 1
+            entries[row] = Entry(bytes: newValue, stamp: stamp)
+            queue.append((key: row, stamp: stamp))
+            while entries.count > capacity, !queue.isEmpty {
+                let front = queue.removeFirst()
+                if entries[front.key]?.stamp == front.stamp {
+                    entries.removeValue(forKey: front.key)
+                }
+            }
+        }
+    }
+}
+
 final class PLEHost {
+    /// `FQ_PLE_TRACE=<path>`: the row-request trace for the LRU pricing
+    /// analysis (see `gather`).
+    static let tracePath = ProcessInfo.processInfo.environment["FQ_PLE_TRACE"]
+    /// `FQ_PLE_CACHE_ROWS=<n>`: the resident row cache's capacity (default
+    /// 65,536 rows, ~21 MB of raw bytes). 0 disables the cache.
+    static let cacheRows = ProcessInfo.processInfo.environment["FQ_PLE_CACHE_ROWS"]
+        .flatMap(Int.init) ?? 65_536
 
     /// The geometry the hash and gather need, all from the model config. The
     /// row width and per-part row count are frozen from the source tensor
@@ -80,6 +128,10 @@ final class PLEHost {
     /// first: the token being routed plus the `ngramSize − 1` predecessors its
     /// window reaches. Never longer.
     private var tail: [(position: Int, token: Int32)] = []
+
+    /// The resident row cache (Phase 4): raw on-disk row bytes keyed by
+    /// absolute row id. nil when `FQ_PLE_CACHE_ROWS=0`.
+    private let rowCache: PLERowCache?
 
     /// Build the host for a Qwen 3.8 install, or return nil when the family
     /// carries no PLE (every other family). `nil` is the "no PLE" answer, not
@@ -140,6 +192,7 @@ final class PLEHost {
                          + "width \(geometry.rowDim)")
         }
         self.quantizationSimulation = quantizationSimulation
+        self.rowCache = Self.cacheRows > 0 ? PLERowCache(capacity: Self.cacheRows) : nil
     }
 
     // MARK: - Sequence state
@@ -270,14 +323,39 @@ final class PLEHost {
         let rows = rowIndices(atPosition: position)
         let rowDim = geometry.rowDim
         var out = [Float16](repeating: 0, count: rows.count * rowDim)
+        // `FQ_PLE_TRACE=<path>`: append the requested row ids, one per line —
+        // the input to the reuse/LRU-hit analysis that prices the Phase 4
+        // resident row cache. Debug-only; the serial gather calls it single-
+        // threaded.
+        if let tracePath = Self.tracePath {
+            if !FileManager.default.fileExists(atPath: tracePath) {
+                FileManager.default.createFile(atPath: tracePath, contents: nil)
+            }
+            if let handle = FileHandle(forWritingAtPath: tracePath) {
+                handle.seekToEndOfFile()
+                let line = rows.map(String.init).joined(separator: "\n") + "\n"
+                handle.write(Data(line.utf8))
+                try? handle.close()
+            }
+        }
         for (h, row) in rows.enumerated() {
             // Consecutive heads sharing a part (they are hash-independent, so
             // this is chance, not structure) would not gain anything: the part
             // handle is cached and a row read is one pread either way.
             let (part, rowInPart) = location(ofRow: row)
             let streamer = try open(part)
-            let bytes = try streamer.readRows(rowInPart..<(rowInPart + 1))
-            totalRowBytesRead &+= UInt64(streamer.byteStride)
+            // Phase 4: hit the resident cache when it holds this row; a miss
+            // takes today's exact pread and stores the raw bytes for next
+            // time, so the disk sequence the expert streamer sees is
+            // unchanged — only the hits leave it.
+            let bytes: Data
+            if let rowCache, let cached = rowCache[row] {
+                bytes = cached
+            } else {
+                bytes = try streamer.readRows(rowInPart..<(rowInPart + 1))
+                totalRowBytesRead &+= UInt64(streamer.byteStride)
+                rowCache?[row] = bytes
+            }
             let base = h * rowDim
             switch streamer.layout {
             case .rawBF16:

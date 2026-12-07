@@ -1,0 +1,14 @@
+[32k-i1-off] [stop=maxTokens prefill=32230tok new=1tok decode=0.00s tok/s=1300.358 prefill=222.55s (144.8tok/s)]
+[32k-i1-off] prefill_counters chunks=32 tiles=33760 expert_misses=265474 bytes=437.49GB MB_per_chunk=13999.6 ple_gather_wall_s=32.30 ple_gathers=32230 ple_bytes=39.34MB qwen4_buckets ple_kv_gpu_ms=0.0 ple_gate_gpu_ms=0.0 ple_conv_gpu_ms=0.0 hc_mix_gpu_ms=0.0 qsa_indexer_gpu_ms=0.0 qsa_attn_gpu_ms=0.0 other_gpu_ms=0.0
+[32k-i1-on] [stop=maxTokens prefill=32230tok new=1tok decode=0.00s tok/s=1231.446 prefill=193.43s (166.6tok/s)]
+[32k-i1-on] prefill_counters chunks=32 tiles=33660 expert_misses=264801 bytes=436.38GB MB_per_chunk=13964.1 ple_gather_wall_s=3.08 ple_gathers=32230 ple_bytes=2.68MB qwen4_buckets ple_kv_gpu_ms=0.0 ple_gate_gpu_ms=0.0 ple_conv_gpu_ms=0.0 hc_mix_gpu_ms=0.0 qsa_indexer_gpu_ms=0.0 qsa_attn_gpu_ms=0.0 other_gpu_ms=0.0
+[32k-i2-off] [stop=maxTokens prefill=32230tok new=1tok decode=0.00s tok/s=1461.939 prefill=223.03s (144.5tok/s)]
+[32k-i2-off] prefill_counters chunks=32 tiles=33810 expert_misses=266029 bytes=438.40GB MB_per_chunk=14028.9 ple_gather_wall_s=32.26 ple_gathers=32230 ple_bytes=39.34MB qwen4_buckets ple_kv_gpu_ms=0.0 ple_gate_gpu_ms=0.0 ple_conv_gpu_ms=0.0 hc_mix_gpu_ms=0.0 qsa_indexer_gpu_ms=0.0 qsa_attn_gpu_ms=0.0 other_gpu_ms=0.0
+[32k-i2-on] [stop=maxTokens prefill=32230tok new=1tok decode=0.00s tok/s=1324.378 prefill=193.02s (167.0tok/s)]
+[32k-i2-on] prefill_counters chunks=32 tiles=33794 expert_misses=265806 bytes=438.03GB MB_per_chunk=14017.1 ple_gather_wall_s=3.03 ple_gathers=32230 ple_bytes=2.68MB qwen4_buckets ple_kv_gpu_ms=0.0 ple_gate_gpu_ms=0.0 ple_conv_gpu_ms=0.0 hc_mix_gpu_ms=0.0 qsa_indexer_gpu_ms=0.0 qsa_attn_gpu_ms=0.0 other_gpu_ms=0.0
+[32k-i3-off] [stop=maxTokens prefill=32230tok new=1tok decode=0.00s tok/s=1293.540 prefill=224.72s (143.4tok/s)]
+[32k-i3-off] prefill_counters chunks=32 tiles=33746 expert_misses=265479 bytes=437.50GB MB_per_chunk=13999.9 ple_gather_wall_s=33.39 ple_gathers=32230 ple_bytes=39.34MB qwen4_buckets ple_kv_gpu_ms=0.0 ple_gate_gpu_ms=0.0 ple_conv_gpu_ms=0.0 hc_mix_gpu_ms=0.0 qsa_indexer_gpu_ms=0.0 qsa_attn_gpu_ms=0.0 other_gpu_ms=0.0
+[32k-i3-on] [stop=maxTokens prefill=32230tok new=1tok decode=0.00s tok/s=1340.461 prefill=192.84s (167.1tok/s)]
+[32k-i3-on] prefill_counters chunks=32 tiles=33762 expert_misses=265606 bytes=437.71GB MB_per_chunk=14006.6 ple_gather_wall_s=3.02 ple_gathers=32230 ple_bytes=2.68MB qwen4_buckets ple_kv_gpu_ms=0.0 ple_gate_gpu_ms=0.0 ple_conv_gpu_ms=0.0 hc_mix_gpu_ms=0.0 qsa_indexer_gpu_ms=0.0 qsa_attn_gpu_ms=0.0 other_gpu_ms=0.0
+
+[exited with code 0]
