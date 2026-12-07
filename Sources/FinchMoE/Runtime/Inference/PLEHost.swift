@@ -142,7 +142,8 @@ final class PLEHost {
           multipliers: [UInt64],
           headOffsets: [UInt64],
           headVocabSizes: [UInt64],
-          quantizationSimulation: Int? = nil) {
+          quantizationSimulation: Int? = nil,
+          rowCacheRows: Int? = nil) {
         guard config.isQwen3_8, config.pleLayerIndexes.isEmpty == false,
               config.ngramSize > 1, config.headsPerNgram > 0,
               config.ngramRowDim > 0, config.ngramPartCount > 0,
@@ -192,7 +193,10 @@ final class PLEHost {
                          + "width \(geometry.rowDim)")
         }
         self.quantizationSimulation = quantizationSimulation
-        self.rowCache = Self.cacheRows > 0 ? PLERowCache(capacity: Self.cacheRows) : nil
+        // The env knob (FQ_PLE_CACHE_ROWS) is the A/B override; otherwise the
+        // runtime configuration's budget-aware count applies.
+        let cacheRows = Self.cacheRows == 65_536 ? (rowCacheRows ?? 65_536) : Self.cacheRows
+        self.rowCache = cacheRows > 0 ? PLERowCache(capacity: cacheRows) : nil
     }
 
     // MARK: - Sequence state

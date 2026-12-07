@@ -994,7 +994,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                       multipliers: c.multipliers,
                                       headOffsets: c.headOffsets,
                                       headVocabSizes: c.headVocabSizes,
-                                      quantizationSimulation: pleQuantSimulation) {
+                                      quantizationSimulation: pleQuantSimulation,
+                                      rowCacheRows: runtimeConfiguration.pleCacheRows) {
                 self.pleHost = host
                 self.ple = try PLE(context: ctx)
                 let hcDim = cfg.hyperConnectionDim

@@ -93,6 +93,11 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     /// read, and the runner refuses other models rather than read a timeline
     /// nothing writes (`KVStorageMode` in `KVCacheManager.swift`).
     public let kvStorageMode: KVStorageMode
+    /// The PLE resident row cache's capacity (Phase 4): raw on-disk n-gram
+    /// rows kept in RAM so repeated 3-grams decode without touching the
+    /// drive. 0 disables it; the env knob FQ_PLE_CACHE_ROWS overrides it in
+    /// the engine.
+    public let pleCacheRows: Int
 
     public init(expertCacheSlots: Int = 16,
                 expertCachePolicy: RuntimeExpertCachePolicy = .lfu,
@@ -106,7 +111,8 @@ public struct RuntimeConfiguration: Sendable, Equatable {
                 qsaIndexerEnabled: Bool = true,
                 prefillTileDepth: Int = 1,
                 prefillTileExperts: Int = 8,
-                kvStorageMode: KVStorageMode = .fp16) {
+                kvStorageMode: KVStorageMode = .fp16,
+                pleCacheRows: Int = 65_536) {
         precondition(Self.allowedExpertCacheSlots.contains(expertCacheSlots),
                      "unsupported expert-cache slot count")
         precondition(Self.allowedPrefillChunkTokens.contains(prefillChunkTokens),
@@ -126,6 +132,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
         self.kvStorageMode = kvStorageMode
         self.prefillTileDepth = prefillTileDepth
         self.prefillTileExperts = prefillTileExperts
+        self.pleCacheRows = max(0, pleCacheRows)
     }
 
     /// Whether the tile pair fits the expert-cache slot budget the prefill
