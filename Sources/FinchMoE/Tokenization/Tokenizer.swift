@@ -288,6 +288,25 @@ public struct GFTokenizer: @unchecked Sendable {
     private static let bosMark     = "<bos>"
 
     public func applyChatTemplate(_ messages: [Message]) throws -> String {
+        var s = try applyChatTemplateBody(messages)
+        switch family {
+        case .gemma4:
+            s = Self.bosMark + s + Self.turnOpen + "model\n<|channel>thought\n<channel|>"
+        case .qwen3_6:
+            // The checkpoint's template opens every assistant turn inside
+            // <think> markers (enable_thinking defaults ON). With thinking
+            // disabled it renders an EMPTY think block — the model then
+            // answers directly. A bare "assistant\n" (no think block) is
+            // out of distribution for this model and degenerates.
+            s += "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        }
+        return s
+    }
+
+    /// The template with no generation tail. A head state is the render of
+    /// the conversation's leading system messages, which must be the full
+    /// prompt's token prefix — the tail lives at the end, not here.
+    public func applyChatTemplateBody(_ messages: [Message]) throws -> String {
         var s = ""
         for (index, message) in messages.enumerated() {
             guard let rawContent = message.content else {
@@ -307,22 +326,12 @@ public struct GFTokenizer: @unchecked Sendable {
                 s += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n"
             }
         }
-        switch family {
-        case .gemma4:
-            s = Self.bosMark + s + Self.turnOpen + "model\n<|channel>thought\n<channel|>"
-        case .qwen3_6:
-            // The checkpoint's template opens every assistant turn inside
-            // <think> markers (enable_thinking defaults ON). With thinking
-            // disabled it renders an EMPTY think block — the model then
-            // answers directly. A bare "assistant\n" (no think block) is
-            // out of distribution for this model and degenerates.
-            s += "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        }
         return s
     }
 
     public func encodeToolChat(messages: [Message],
-                               tools: [FunctionDefinition]) throws -> [Int32] {
+                               tools: [FunctionDefinition],
+                               addGenerationPrompt: Bool = true) throws -> [Int32] {
         guard tokenizer.hasChatTemplate else {
             throw GFTokenizerError.missingToolTemplate
         }
@@ -360,7 +369,7 @@ public struct GFTokenizer: @unchecked Sendable {
         return try tokenizer.applyChatTemplate(
             messages: upstreamMessages,
             chatTemplate: nil,
-            addGenerationPrompt: true,
+            addGenerationPrompt: addGenerationPrompt,
             truncation: false,
             maxLength: nil,
             tools: upstreamTools,

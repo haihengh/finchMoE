@@ -95,3 +95,39 @@ public struct PrefillCheckpointLadder: Sendable {
         points.removeAll()
     }
 }
+
+/// Where a session takes its automatic ladder points. Shared by the app and
+/// the server so the two cannot drift on the page size or the floor.
+public enum PrefillCheckpointPolicy {
+    /// Values per page in the automatic point positions.
+    public static let pageTokens = 32
+
+    /// The page boundary before the prompt's end: a regenerate re-prefills at
+    /// most one page, and the point sits before most templates' reply tail so
+    /// its token prefix stays stable across turns. Short prompts skip it —
+    /// a point costs a state-sized allocation and re-prefilling 1,024 tokens
+    /// is only a few seconds, so the point starts paying for itself past that.
+    public static func turnBoundary(promptTokenCount: Int) -> Int? {
+        guard promptTokenCount >= 1_024 else { return nil }
+        var position = promptTokenCount - promptTokenCount % pageTokens
+        if position == promptTokenCount { position -= pageTokens }
+        return position > 0 ? position : nil
+    }
+
+    /// Every whole 4,096-token mark of a long prompt (a cancelled prefill
+    /// retries from the last one), plus the turn boundary, ascending and
+    /// deduplicated.
+    public static func positions(promptTokenCount: Int,
+                                 turnBoundary: Int?) -> [Int] {
+        var positions: [Int] = []
+        if promptTokenCount > 4_096 {
+            for mark in stride(from: 4_096, to: promptTokenCount, by: 4_096) {
+                positions.append(mark)
+            }
+        }
+        if let turnBoundary, !positions.contains(turnBoundary) {
+            positions.append(turnBoundary)
+        }
+        return positions
+    }
+}
