@@ -1335,6 +1335,65 @@ import FinchMoEValidationSupport
                 "a restored branch diverges from a fresh prefix + branch run")
     }
 
+    /// The int8 storage is the product path: a quarter of the recurrent
+    /// bytes, with the codec's error the only difference. Restore a coded
+    /// checkpoint and hold the result to two facts — every restored value is
+    /// exactly the independent decode of the checkpoint, and everything that
+    /// is not coded (conv history, PLE) round-trips byte for byte. The branch
+    /// mechanics themselves are gated bit-exactly by the test above.
+    @Test func codedCheckpointRestoresInsideTheCodecBound() async throws {
+        let model = try await Qwen38EngineLoadTests.loadToy38()
+        let vocab = Qwen38EngineLoadTests.Toy38.vocab
+        let runner = try Self.makeRunner(model)
+        let logits = try #require(model.device.makeBuffer(
+            length: vocab * MemoryLayout<Float16>.size,
+            options: .storageModeShared))
+        let prefix = [Int32](3..<9)
+        let result = try await runner.prefillChunked(
+            tokens: prefix[...], startPosition: 0,
+            outputMode: .logits, config: .defaultChunked,
+            into: logits, onProgress: { _ in })
+        #expect(result.newPosition == prefix.count)
+
+        let exact = runner.captureStateCheckpoint()
+        let coded = runner.captureStateCheckpoint(storage: .int8)
+
+        let exactRecurrentBytes = exact.gdnRecurrent.reduce(0) { $0 + $1.byteCount }
+        let codedRecurrentBytes = coded.gdnRecurrent.reduce(0) { $0 + $1.byteCount }
+        #expect(codedRecurrentBytes * 3 < exactRecurrentBytes,
+                "coded recurrent \(codedRecurrentBytes) B vs exact \(exactRecurrentBytes) B — the codec must be about a quarter, not a copy")
+
+        try runner.restoreStateCheckpoint(coded)
+        let restored = runner.captureStateCheckpoint()
+
+        #expect(restored.position == exact.position)
+        #expect(restored.gdnConv == exact.gdnConv,
+                "conv history is not coded; it must round-trip byte for byte")
+        #expect(restored.pleConv == exact.pleConv
+                    && restored.pleConvNext == exact.pleConvNext,
+                "the PLE conv history is not coded; it must round-trip byte for byte")
+
+        #expect(restored.gdnRecurrent.count == exact.gdnRecurrent.count)
+        for (i, triple) in zip(coded.gdnRecurrent,
+                               zip(exact.gdnRecurrent, restored.gdnRecurrent)).enumerated() {
+            let (codedSlice, pair) = triple
+            let (before, after) = pair
+            guard case .int8(let c) = codedSlice,
+                  case .exact(let want) = before,
+                  case .exact(let got) = after else {
+                Issue.record("layer \(i): expected an int8 capture restored into exact captures")
+                continue
+            }
+            var decoded = [Float](repeating: 0, count: c.valueCount)
+            decoded.withUnsafeMutableBytes { StateCodec.decode(c, into: $0.baseAddress!) }
+            let decodedData = decoded.withUnsafeBytes { Data($0) }
+            #expect(want.count == c.valueCount * MemoryLayout<Float>.size,
+                    "layer \(i): the exact capture is not one fp32 value per code")
+            #expect(got == decodedData,
+                    "layer \(i): restore must write exactly the decoded checkpoint")
+        }
+    }
+
     // MARK: - Selector-less prefill
 
     /// Regression: chunked prefill must not trap when there is no QSA selector.

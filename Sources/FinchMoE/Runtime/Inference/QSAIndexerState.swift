@@ -217,6 +217,10 @@ final class QSAIndexerState {
         let pooledBlocks: [Int]
         let rawKeys: [Data]
         let pooled: [Data]
+
+        var byteCount: Int {
+            rawKeys.reduce(0) { $0 + $1.count } + pooled.reduce(0) { $0 + $1.count }
+        }
     }
 
     func checkpoint(position: Int) -> Checkpoint {

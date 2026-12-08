@@ -1150,27 +1150,60 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     ///
     /// Text only: the mRoPE positions and vision mask are per-request, not
     /// positional state, so a multimodal run cannot use a checkpoint.
+    /// How a checkpoint stores the recurrent state, the one piece big enough
+    /// to matter (108 MB fp32 on Qwen 3.8).
+    public enum StateCheckpointStorage: Sendable {
+        /// Copy the running state byte for byte: restore is bit-exact.
+        case exact
+        /// Code each layer through `StateCodec` (~26% of the fp32 bytes);
+        /// restore carries the codec's error, bounded by half a scale of
+        /// each 32-value block.
+        case int8
+    }
+
     public struct StateCheckpoint: Sendable {
         public let position: Int
         let decodePositionOffset: Int
-        let gdnRecurrent: [Data]
+        let gdnRecurrent: [RecurrentStateSlice]
         let gdnConv: [Data]
         let pleConv: Data
         let pleConvNext: Data
         let pleTail: [(position: Int, token: Int32)]
         let qsa: QSAIndexerState.Checkpoint?
+
+        /// The bytes the checkpoint holds; the recurrent state dominates.
+        public var byteCount: Int {
+            gdnRecurrent.reduce(0) { $0 + $1.byteCount }
+                + gdnConv.reduce(0) { $0 + $1.count }
+                + pleConv.count + pleConvNext.count
+                + (qsa?.byteCount ?? 0)
+        }
     }
 
     /// Capture the recurrent state at the current cursor. The GPU is drained
     /// first: a chunked prefill returns with its last chunk in flight.
-    public func captureStateCheckpoint() -> StateCheckpoint {
+    public func captureStateCheckpoint(
+        storage: StateCheckpointStorage = .exact
+    ) -> StateCheckpoint {
         drainGPU()
         let position = kv?.position ?? 0
         return StateCheckpoint(
             position: position,
             decodePositionOffset: decodePositionOffset,
-            gdnRecurrent: gdnRecurrentState.map {
-                Data(bytes: $0.contents(), count: $0.length)
+            gdnRecurrent: gdnRecurrentState.map { buffer in
+                switch storage {
+                case .exact:
+                    return .exact(Data(bytes: buffer.contents(), count: buffer.length))
+                case .int8:
+                    let values = buffer.length / MemoryLayout<Float>.size
+                    if let coded = StateCodec.encode(fp32: buffer.contents(),
+                                                     valueCount: values) {
+                        return .int8(coded)
+                    }
+                    // A layer whose values are not whole codec blocks keeps
+                    // its exact bytes rather than being padded.
+                    return .exact(Data(bytes: buffer.contents(), count: buffer.length))
+                }
             },
             gdnConv: gdnConvState.map {
                 Data(bytes: $0.contents(), count: $0.length)
@@ -1217,8 +1250,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 }
             }
         }
-        for (data, buffer) in zip(checkpoint.gdnRecurrent, gdnRecurrentState) {
-            try copy(data, into: buffer)
+        for (slice, buffer) in zip(checkpoint.gdnRecurrent, gdnRecurrentState) {
+            switch slice {
+            case .exact(let data):
+                try copy(data, into: buffer)
+            case .int8(let coded):
+                guard coded.valueCount * MemoryLayout<Float>.size == buffer.length else {
+                    throw PrefillError.prefillCursorMismatch(
+                        "coded checkpoint holds \(coded.valueCount) values; "
+                            + "the buffer holds \(buffer.length / MemoryLayout<Float>.size)")
+                }
+                StateCodec.decode(coded, into: buffer.contents())
+            }
         }
         for (data, buffer) in zip(checkpoint.gdnConv, gdnConvState) {
             try copy(data, into: buffer)
