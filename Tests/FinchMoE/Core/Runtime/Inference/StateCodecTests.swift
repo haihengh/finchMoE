@@ -40,6 +40,38 @@ import Foundation
         }
     }
 
+    /// The QSA key timelines are fp16; the same block codec must hold there
+    /// too, with the buffer's fp16 rounding as the only extra step.
+    @Test func fp16RoundTripStaysInsideHalfAScale() throws {
+        let count = 512
+        var x = [Float16](repeating: 0, count: count)
+        for i in 0..<count {
+            x[i] = Float16(Float(sin(Double(i) * 0.29)) * 2)
+        }
+        let coded = try #require(x.withUnsafeBytes {
+            StateCodec.encode(fp16: $0.baseAddress!, valueCount: count)
+        })
+        #expect(coded.byteCount < count * MemoryLayout<Float16>.size,
+                "coding fp16 must shrink it")
+
+        var y = [Float16](repeating: .nan, count: count)
+        y.withUnsafeMutableBytes { StateCodec.decode(coded, intoFP16: $0.baseAddress!) }
+        coded.scales.withUnsafeBytes { raw in
+            let scale = raw.bindMemory(to: UInt16.self)
+            for b in 0..<(count / StateCodec.blockValues) {
+                let wide = Quantization.bf16ToFloat(scale[b])
+                let base = b * StateCodec.blockValues
+                for i in 0..<StateCodec.blockValues {
+                    // Half a scale, plus the fp16 store rounding (≤ 1e-3 at
+                    // these magnitudes).
+                    let error = abs(Float(x[base + i]) - Float(y[base + i]))
+                    #expect(error <= 0.5 * wide + 0.002,
+                            "block \(b) value \(i): \(x[base + i]) coded to \(y[base + i])")
+                }
+            }
+        }
+    }
+
     @Test func zeroBlockRestoresExactly() throws {
         let count = 64
         let x = [Float](repeating: 0, count: count)

@@ -1392,6 +1392,33 @@ import FinchMoEValidationSupport
             #expect(got == decodedData,
                     "layer \(i): restore must write exactly the decoded checkpoint")
         }
+
+        // The QSA timelines take the same codec in the int8 storage (they are
+        // fp16); restore must write exactly their independent decode.
+        let codedQSA = try #require(coded.qsa)
+        let exactQSA = try #require(exact.qsa)
+        let restoredQSA = try #require(restored.qsa)
+        #expect(codedQSA.byteCount < exactQSA.byteCount * 3 / 4,
+                "coded QSA \(codedQSA.byteCount) B vs exact \(exactQSA.byteCount) B")
+        for (i, triple) in zip(codedQSA.rawKeys,
+                               zip(exactQSA.rawKeys, restoredQSA.rawKeys)).enumerated() {
+            let (codedSlice, pair) = triple
+            let (before, after) = pair
+            guard case .int8(let c) = codedSlice,
+                  case .exact(let want) = before,
+                  case .exact(let got) = after else {
+                Issue.record("QSA raw layer \(i): expected an int8 capture restored into exact captures")
+                continue
+            }
+            var decoded = [Float16](repeating: 0, count: c.valueCount)
+            decoded.withUnsafeMutableBytes {
+                StateCodec.decode(c, intoFP16: $0.baseAddress!)
+            }
+            #expect(want.count == c.valueCount * MemoryLayout<Float16>.size,
+                    "QSA raw layer \(i): the exact capture is not one fp16 value per code")
+            #expect(got == decoded.withUnsafeBytes { Data($0) },
+                    "QSA raw layer \(i): restore must write exactly the decoded timeline")
+        }
     }
 
     /// A checkpoint split must be invisible to the prefill: the same tokens

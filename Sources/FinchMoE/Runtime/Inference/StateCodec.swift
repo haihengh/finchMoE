@@ -36,8 +36,21 @@ enum StateCodec {
     /// is zero or not a whole number of blocks — the caller keeps the exact
     /// bytes instead of padding.
     static func encode(fp32 source: UnsafeRawPointer, valueCount: Int) -> Coded? {
+        encode(source, valueCount: valueCount, as: Float.self)
+    }
+
+    /// Code `valueCount` fp16 values — the QSA key timelines. The restored
+    /// value is written back as fp16, so the buffer's own rounding is the
+    /// only extra step.
+    static func encode(fp16 source: UnsafeRawPointer, valueCount: Int) -> Coded? {
+        encode(source, valueCount: valueCount, as: Float16.self)
+    }
+
+    private static func encode<Element: BinaryFloatingPoint>(
+        _ source: UnsafeRawPointer, valueCount: Int, as: Element.Type
+    ) -> Coded? {
         guard valueCount > 0, valueCount % blockValues == 0 else { return nil }
-        let values = source.assumingMemoryBound(to: Float.self)
+        let values = source.assumingMemoryBound(to: Element.self)
         let blocks = valueCount / blockValues
         var codes = Data(count: valueCount)
         var scales = Data(count: blocks * MemoryLayout<UInt16>.size)
@@ -53,7 +66,7 @@ enum StateCodec {
                     // the block is finite (Splash's `state_codec_magnitude`).
                     var amax: UInt32 = 0
                     for i in 0..<blockValues {
-                        amax = max(amax, values[base + i].bitPattern & 0x7fff_ffff)
+                        amax = max(amax, Float(values[base + i]).bitPattern & 0x7fff_ffff)
                     }
                     if amax >= 0x7f80_0000 {
                         scale[b] = Quantization.bf16Bits(.nan)
@@ -71,7 +84,8 @@ enum StateCodec {
                         continue
                     }
                     for i in 0..<blockValues {
-                        let q = (values[base + i] / wide).rounded(.toNearestOrEven)
+                        let q = (Float(values[base + i]) / wide)
+                            .rounded(.toNearestOrEven)
                         code[base + i] = Int8(max(-127, min(127, q)))
                     }
                 }
@@ -83,12 +97,23 @@ enum StateCodec {
     /// Write `coded` back into `destination` as fp32. A NaN scale restores
     /// every value of its block as NaN, which is what the encoder meant.
     static func decode(_ coded: Coded, into destination: UnsafeMutableRawPointer) {
+        decode(coded, into: destination, as: Float.self)
+    }
+
+    /// Write `coded` back into `destination` as fp16 (the QSA timelines).
+    static func decode(_ coded: Coded, intoFP16 destination: UnsafeMutableRawPointer) {
+        decode(coded, into: destination, as: Float16.self)
+    }
+
+    private static func decode<Element: BinaryFloatingPoint>(
+        _ coded: Coded, into destination: UnsafeMutableRawPointer, as: Element.Type
+    ) {
         precondition(coded.codes.count == coded.valueCount,
                      "state codec: one code per value")
         precondition(coded.scales.count
                         == coded.valueCount / blockValues * MemoryLayout<UInt16>.size,
                      "state codec: one bf16 scale per block")
-        let values = destination.assumingMemoryBound(to: Float.self)
+        let values = destination.assumingMemoryBound(to: Element.self)
         coded.codes.withUnsafeBytes { codeBuffer in
             coded.scales.withUnsafeBytes { scaleBuffer in
                 let code = codeBuffer.bindMemory(to: Int8.self)
@@ -97,7 +122,7 @@ enum StateCodec {
                     let wide = Quantization.bf16ToFloat(scale[b])
                     let base = b * blockValues
                     for i in 0..<blockValues {
-                        values[base + i] = Float(code[base + i]) * wide
+                        values[base + i] = Element(Float(code[base + i]) * wide)
                     }
                 }
             }
@@ -108,6 +133,20 @@ enum StateCodec {
 /// One GDN layer's recurrent state in a checkpoint: the running fp32 bytes,
 /// or the codec's codes and scales.
 enum RecurrentStateSlice: Sendable {
+    case exact(Data)
+    case int8(StateCodec.Coded)
+
+    var byteCount: Int {
+        switch self {
+        case .exact(let data): return data.count
+        case .int8(let coded): return coded.byteCount
+        }
+    }
+}
+
+/// One QSA timeline in a checkpoint (raw keys or pooled keys): the running
+/// fp16 bytes, or the codec's codes and scales.
+enum QSAStateSlice: Sendable {
     case exact(Data)
     case int8(StateCodec.Coded)
 

@@ -1212,7 +1212,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             pleConvNext: Data(bytes: pleConvStateNext.contents(),
                               count: pleConvStateNext.length),
             pleTail: pleHost?.checkpointTail() ?? [],
-            qsa: qsaState?.checkpoint(position: position))
+            qsa: qsaState?.checkpoint(position: position,
+                                      coded: storage == .int8))
     }
 
     /// Restore a checkpoint: the KV cursor moves back, the recurrent buffers

@@ -215,32 +215,49 @@ final class QSAIndexerState {
     struct Checkpoint: Sendable {
         let position: Int
         let pooledBlocks: [Int]
-        let rawKeys: [Data]
-        let pooled: [Data]
+        let rawKeys: [QSAStateSlice]
+        let pooled: [QSAStateSlice]
 
         var byteCount: Int {
-            rawKeys.reduce(0) { $0 + $1.count } + pooled.reduce(0) { $0 + $1.count }
+            rawKeys.reduce(0) { $0 + $1.byteCount }
+                + pooled.reduce(0) { $0 + $1.byteCount }
         }
     }
 
-    func checkpoint(position: Int) -> Checkpoint {
+    /// The buffers are fp16; code them through the state codec when the value
+    /// count is whole 32-value blocks (it always is for the real geometry —
+    /// `idxDim` is 128), else keep the exact bytes. The raw timeline dominates
+    /// a long checkpoint: at 32K, Qwen4's 10 full layers are ~84 MB fp16.
+    private static func slice(fp16 source: UnsafeRawPointer,
+                              valueCount: Int,
+                              coded: Bool) -> QSAStateSlice {
+        if coded, let c = StateCodec.encode(fp16: source, valueCount: valueCount) {
+            return .int8(c)
+        }
+        return .exact(Data(bytes: source,
+                           count: valueCount * MemoryLayout<Float16>.size))
+    }
+
+    func checkpoint(position: Int, coded: Bool = true) -> Checkpoint {
         // The raw-key buffers are the maxContext timeline; derive the bound
         // from the allocation rather than storing maxContext a second time.
         let rows = layers.first.map {
             $0.rawKeys.length / MemoryLayout<Float16>.size / idxDim
         } ?? 0
         let clipped = max(0, min(position, rows))
-        let rawBytes = clipped * idxDim * MemoryLayout<Float16>.size
         return Checkpoint(
             position: clipped,
             pooledBlocks: layers.map(\.pooledBlocks),
             rawKeys: layers.map { layer in
-                Data(bytes: layer.rawKeys.contents(), count: rawBytes)
+                Self.slice(fp16: layer.rawKeys.contents(),
+                           valueCount: clipped * idxDim,
+                           coded: coded)
             },
             pooled: layers.enumerated().map { _, layer in
                 let blocks = max(0, min(layer.pooledBlocks, maxBlocks))
-                return Data(bytes: layer.pooled.contents(),
-                            count: blocks * idxDim * MemoryLayout<Float16>.size)
+                return Self.slice(fp16: layer.pooled.contents(),
+                                  valueCount: blocks * idxDim,
+                                  coded: coded)
             })
     }
 
@@ -252,17 +269,26 @@ final class QSAIndexerState {
                         && checkpoint.pooled.count == layers.count
                         && checkpoint.pooledBlocks.count == layers.count,
                      "QSA checkpoint layer count mismatch")
+        func restore(_ slice: QSAStateSlice, into buffer: MTLBuffer) {
+            switch slice {
+            case .exact(let data):
+                if !data.isEmpty {
+                    data.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            memcpy(buffer.contents(), base, raw.count)
+                        }
+                    }
+                }
+            case .int8(let coded):
+                precondition(coded.valueCount * MemoryLayout<Float16>.size
+                                <= buffer.length,
+                             "QSA coded checkpoint overruns its buffer")
+                StateCodec.decode(coded, intoFP16: buffer.contents())
+            }
+        }
         for i in layers.indices {
-            checkpoint.rawKeys[i].withUnsafeBytes { raw in
-                if let base = raw.baseAddress, raw.count > 0 {
-                    memcpy(layers[i].rawKeys.contents(), base, raw.count)
-                }
-            }
-            checkpoint.pooled[i].withUnsafeBytes { raw in
-                if let base = raw.baseAddress, raw.count > 0 {
-                    memcpy(layers[i].pooled.contents(), base, raw.count)
-                }
-            }
+            restore(checkpoint.rawKeys[i], into: layers[i].rawKeys)
+            restore(checkpoint.pooled[i], into: layers[i].pooled)
             layers[i].pooledBlocks = max(0, min(checkpoint.pooledBlocks[i], maxBlocks))
             memset(layers[i].cellCount.contents(), 0, layers[i].cellCount.length)
         }
