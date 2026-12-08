@@ -4096,6 +4096,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             phase1HitSplitRoutedBufs = plannedBlobs.map { $0.buffer }
             phase1HitSplitArgBuf = moe.makeRoutedArgumentBuffer(
                 routedBlobs: phase1HitSplitRoutedBufs,
+                routedBlobOffsets: plannedBlobs.map { Int($0.offset) },
                 topK: topK)
             if let argBuf = phase1HitSplitArgBuf, plan.hits > 0, !plan.misses.isEmpty {
                 writeActiveSlots(phase1HitSlots, into: moeHitActiveSlots)
@@ -4171,6 +4172,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         let layerIo = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIoStart
         totalIoNanos &+= layerIo
         let routedBufs = blobs.map { $0.buffer }
+        let routedBlobOffsets = blobs.map { Int($0.offset) }
         let tCb2Start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
         let routedCB = ctx.queue.makeCommandBuffer()!
@@ -4179,6 +4181,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             : nil
         let argBuf = splitArgBuf ?? moe.makeReusedRoutedArgumentBuffer(
             routedBlobs: routedBufs,
+            routedBlobOffsets: routedBlobOffsets,
             topK: topK)
         if splitArgBuf != nil {
             writeActiveSlots(phase1MissSlots, into: moeMissActiveSlots)

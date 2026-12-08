@@ -1,5 +1,5 @@
 import Foundation
-import Metal
+@preconcurrency import Metal
 
 /// A double-buffered expert file store for cross-layer prefill streaming
 /// (Phase 5's ring).
@@ -93,6 +93,16 @@ final class RingExpertStore: @unchecked Sendable {
         defer { lock.unlock() }
         guard filledLayer[segment] == layer else { return nil }
         return segments[segment].buffer
+    }
+
+    /// Whether the segment for `layer` holds that layer's bytes or is
+    /// currently filling them. The layer files are immutable for a run, so a
+    /// completed fill stays valid until another layer overwrites the segment.
+    func holdsOrFills(layer: Int) -> Bool {
+        let segment = Self.segmentIndex(for: layer)
+        lock.lock()
+        defer { lock.unlock() }
+        return filledLayer[segment] == layer
     }
 
     /// Start reading `length` bytes of `fd` (the layer's expert file) into the

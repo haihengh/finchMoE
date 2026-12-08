@@ -73,6 +73,11 @@ public struct Model {
     final class StreamersBox: @unchecked Sendable {
         var streamers: [PreadExpertStreamer?]
         var layerVerified: [Bool]
+        /// Phase 5's cross-layer ring: shared by every layer, two segments.
+        /// Created on the first fill; guarded by `streamersQueue`.
+        var ring: RingExpertStore?
+        /// Set after a ring failure; the runner falls back for the process.
+        var ringDisabled = false
         /// Where the `io` wall clock goes, accumulated here rather than on the
         /// runner because two of the three spans are only visible inside the
         /// fetch. Written from the single `DispatchQueue.global` worker that

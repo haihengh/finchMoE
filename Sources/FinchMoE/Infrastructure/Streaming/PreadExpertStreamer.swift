@@ -94,6 +94,13 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     public let slotCount: Int
     public let cachePolicy: ExpertCachePolicy
 
+    /// The layer file's descriptor and byte length, for the cross-layer
+    /// ring's whole-file fill. The store dups the descriptor; the streamer
+    /// keeps ownership and toggles `F_NOCACHE` on it per call.
+    var ringFillSource: (descriptor: Int32, length: Int) {
+        (fd, Int(layout.streamSize))
+    }
+
     private let fd: Int32
     private let slotPointers: [UnsafeMutableRawPointer]
     private let slotBuffers: [MTLBuffer]
