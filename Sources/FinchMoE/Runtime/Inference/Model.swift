@@ -34,6 +34,9 @@ public struct Model {
     /// Decode reads every routed expert on every step and does not retain
     /// expert contents between steps. Prefill keeps the cached planner.
     public let directExpertCache: Bool
+    /// Phase 5's cross-layer expert ring (see `RuntimeConfiguration`). The
+    /// engine's `FQ_PREFILL_RING` environment knob overrides it.
+    public let prefillRing: Bool
     /// The policy the loader *resolved to*. Under
     /// `ModelIntegrityPreference.automatic` this is the answer, not the request;
     /// see `integrityOutcome` for which it was.
@@ -139,6 +142,7 @@ public struct Model {
          streamingMode: ExpertStreamingMode,
          expertCachePolicy: ExpertCachePolicy,
          directExpertCache: Bool,
+         prefillRing: Bool,
          integrityPolicy: ModelIntegrityPolicy,
          integrityOutcome: ModelIntegrityOutcome,
          residentBuffer: ResidentBuffer,
@@ -152,6 +156,7 @@ public struct Model {
         self.streamingMode = streamingMode
         self.expertCachePolicy = expertCachePolicy
         self.directExpertCache = directExpertCache
+        self.prefillRing = prefillRing
         self.integrityPolicy = integrityPolicy
         self.integrityOutcome = integrityOutcome
         self.residentBuffer = residentBuffer
@@ -760,6 +765,7 @@ extension Model {
                             streamingMode: ExpertStreamingMode = .pread(slotCount: 16),
                             expertCachePolicy: ExpertCachePolicy = PreadExpertStreamer.cachePolicyDefault,
                             directExpertCache: Bool = false,
+                            prefillRing: Bool = false,
                             integrityPolicy: ModelIntegrityPreference = .automatic,
                             loadStats: UnsafeMutablePointer<ModelLoadStats>? = nil) throws -> Model {
         var stats = ModelLoadStats()
@@ -879,6 +885,7 @@ extension Model {
             streamingMode: streamingMode,
             expertCachePolicy: expertCachePolicy,
             directExpertCache: directExpertCache,
+            prefillRing: prefillRing,
             integrityPolicy: effectivePolicy,
             integrityOutcome: resolution.outcome,
             residentBuffer: residentBuffer,

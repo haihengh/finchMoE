@@ -248,10 +248,15 @@ extension Model {
 
     // MARK: - Cross-layer expert ring (Phase 5)
 
-    /// `FQ_PREFILL_RING=1` (process-level A/B): stream the next layer's whole
-    /// expert file into a ring segment while the current layer computes.
-    public static let prefillRingEnabled =
-        ProcessInfo.processInfo.environment["FQ_PREFILL_RING"] == "1"
+    /// The process-level override: nil means the model's option decides,
+    /// `FQ_PREFILL_RING=1` forces the ring on (A/B), `=0` forces it off.
+    static let prefillRingOverride: Bool? =
+        ProcessInfo.processInfo.environment["FQ_PREFILL_RING"].map { $0 != "0" }
+
+    /// Whether this model streams experts through the cross-layer ring.
+    public var prefillRingEnabled: Bool {
+        Self.prefillRingOverride ?? prefillRing
+    }
 
     /// Whether the ring is on and healthy. The tile loops consult this per
     /// tile, so it takes the streamer queue only to read the disabled flag.
@@ -259,7 +264,7 @@ extension Model {
     /// resident mode) makes the ring redundant — and its whole-table reads
     /// would only add traffic — so the ring stands down there.
     public var ringIsActive: Bool {
-        guard Self.prefillRingEnabled else { return false }
+        guard prefillRingEnabled else { return false }
         guard case .pread(let slots) = streamingMode,
               slots < packedExpertsLayout.expertsPerLayer else { return false }
         return !streamersQueue.sync(execute: { streamersBox.ringDisabled })
@@ -279,7 +284,7 @@ extension Model {
     /// when the segment already holds that layer (the files are immutable for
     /// a run), so a repeat call costs nothing.
     public func beginRingFill(layer L: Int) throws {
-        guard Self.prefillRingEnabled else { return }
+        guard prefillRingEnabled else { return }
         guard L >= 0, L < packedExpertsLayout.numLayers else { return }
         if streamersQueue.sync(execute: { streamersBox.ringDisabled }) { return }
         try ensureLayerOpened(L)
@@ -315,7 +320,7 @@ extension Model {
     /// the fill's. The views are `(segment buffer, expert file offset)`, the
     /// same shape `fetchRoutedExperts` returns from its slots.
     public func ringExpertViews(layer L: Int, experts: [Int]) throws -> [TensorView]? {
-        guard Self.prefillRingEnabled else { return nil }
+        guard prefillRingEnabled else { return nil }
         if streamersQueue.sync(execute: { streamersBox.ringDisabled }) { return nil }
         try beginRingFill(layer: L)
         guard let store = streamersQueue.sync(execute: { streamersBox.ring }) else {

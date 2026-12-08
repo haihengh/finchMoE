@@ -99,6 +99,13 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     /// the engine.
     public let pleCacheRows: Int
 
+    /// Phase 5's cross-layer expert ring: while a prefill layer computes, the
+    /// next layer's whole expert file streams into one of two shared
+    /// segments. Opt-in (measured −16 % external / −5.5 % internal at 8K);
+    /// costs 2× the layer file in RAM. `FQ_PREFILL_RING` overrides it in the
+    /// engine (1 forces on, 0 forces off).
+    public let prefillRing: Bool
+
     public init(expertCacheSlots: Int = 16,
                 expertCachePolicy: RuntimeExpertCachePolicy = .lfu,
                 directExpertCache: Bool = false,
@@ -112,7 +119,8 @@ public struct RuntimeConfiguration: Sendable, Equatable {
                 prefillTileDepth: Int = 1,
                 prefillTileExperts: Int = 8,
                 kvStorageMode: KVStorageMode = .fp16,
-                pleCacheRows: Int = 65_536) {
+                pleCacheRows: Int = 65_536,
+                prefillRing: Bool = false) {
         precondition(Self.allowedExpertCacheSlots.contains(expertCacheSlots),
                      "unsupported expert-cache slot count")
         precondition(Self.allowedPrefillChunkTokens.contains(prefillChunkTokens),
@@ -133,6 +141,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
         self.prefillTileDepth = prefillTileDepth
         self.prefillTileExperts = prefillTileExperts
         self.pleCacheRows = max(0, pleCacheRows)
+        self.prefillRing = prefillRing
     }
 
     /// Whether the tile pair fits the expert-cache slot budget the prefill

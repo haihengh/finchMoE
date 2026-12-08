@@ -1862,7 +1862,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         prefillNoCacheActive = bypassPageCache
         defer { prefillNoCacheActive = previousNoCache }
         let previousRing = prefillRingActive
-        prefillRingActive = Model.prefillRingEnabled
+        prefillRingActive = model.prefillRingEnabled
             && tokens.count >= Model.prefillRingMinTokens
         defer { prefillRingActive = previousRing }
         if let multimodal {
