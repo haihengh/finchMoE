@@ -146,6 +146,8 @@ public func runRawCompletion(producer: any LogitProducer,
                              scratch: RawCompletionScratch,
                              prefillConfig: PrefillRuntimeConfig = .defaultChunked,
                              multimodal: MultimodalPrefillInput? = nil,
+                             prefillCheckpointPositions: [Int] = [],
+                             onPrefillCheckpoint: ((Int, RealForwardRunner.StateCheckpoint) -> Void)? = nil,
                              prefillLogitsDumpPath: String? = nil,
                              start: RawCompletionStart = .reset,
                              shouldStop: () -> Bool = { false },
@@ -213,14 +215,37 @@ public func runRawCompletion(producer: any LogitProducer,
     case .chunked where producer is any ChunkedPrefillRunner:
         let chunked = producer as! any ChunkedPrefillRunner
         let mode: PrefillOutputMode = fusedGreedy ? .greedyIfAvailable : .logits
-        let result = try await chunked.prefillChunked(tokens: prefillTokens,
+        // Checkpoints are state + cursor, so they are meaningless on an
+        // image-conditioned prompt (its mRoPE timeline and vision mask are
+        // per-request), and a producer that is not the real runner has no
+        // state to capture.
+        let checkpoints = multimodal == nil ? prefillCheckpointPositions : []
+        let result: PrefillResult
+        if let runner = producer as? RealForwardRunner,
+           let onPrefillCheckpoint, !checkpoints.isEmpty {
+            result = try await runner.prefillChunked(
+                tokens: prefillTokens,
+                startPosition: position,
+                outputMode: mode,
+                config: prefillConfig,
+                into: scratch.logits,
+                checkpointPositions: checkpoints,
+                onProgress: { done in
+                    onProgress(.prefill(done: cachedPromptTokens + done,
+                                        total: promptIds.count))
+                },
+                onCheckpoint: onPrefillCheckpoint)
+        } else {
+            result = try await chunked.prefillChunked(tokens: prefillTokens,
                                                       startPosition: position,
                                                       outputMode: mode,
                                                       config: prefillConfig,
                                                       into: scratch.logits,
                                                       onProgress: { done in
-            onProgress(.prefill(done: cachedPromptTokens + done, total: promptIds.count))
-        }, multimodal: multimodal)
+                onProgress(.prefill(done: cachedPromptTokens + done,
+                                    total: promptIds.count))
+            }, multimodal: multimodal)
+        }
         if mode == .logits, result.seed != .logitsWritten {
             throw PrefillError.unsupportedPrefillSeed(
                 "RawCompletion chunked prefill requested logits but producer returned \(result.seed)")

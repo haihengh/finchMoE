@@ -1769,6 +1769,56 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                  multimodal: nil)
     }
 
+    /// Chunked prefill that splits at `checkpointPositions` and captures a
+    /// state checkpoint after each split (Phase 7's ladder). Splitting is
+    /// invisible to the result — the chunk path cannot see where its spans
+    /// fall — and each capture drains the GPU, so a long prefill pays one
+    /// drain per requested point.
+    public func prefillChunked(tokens: ArraySlice<Int32>,
+                               startPosition: Int,
+                               outputMode: PrefillOutputMode,
+                               config: PrefillRuntimeConfig,
+                               into logits: MTLBuffer,
+                               checkpointPositions: [Int],
+                               captureStorage: StateCheckpointStorage = .int8,
+                               onProgress: (Int) -> Void,
+                               onCheckpoint: (Int, StateCheckpoint) -> Void)
+        async throws -> PrefillResult {
+        let end = startPosition + tokens.count
+        let cuts = Array(Set(checkpointPositions))
+            .filter { $0 > startPosition && $0 < end }
+            .sorted()
+        guard !cuts.isEmpty else {
+            return try await prefillChunked(tokens: tokens,
+                                            startPosition: startPosition,
+                                            outputMode: outputMode,
+                                            config: config,
+                                            into: logits,
+                                            onProgress: onProgress)
+        }
+        var result = PrefillResult(newPosition: startPosition, seed: .logitsWritten)
+        var remaining = tokens
+        var cursor = startPosition
+        for cut in cuts + [end] {
+            let take = cut - cursor
+            result = try await prefillChunked(
+                tokens: remaining.prefix(take),
+                startPosition: cursor,
+                outputMode: outputMode,
+                config: config,
+                into: logits,
+                onProgress: { done in
+                    onProgress(cursor - startPosition + done)
+                })
+            remaining = remaining.dropFirst(take)
+            cursor = cut
+            if cut < end {
+                onCheckpoint(cut, captureStateCheckpoint(storage: captureStorage))
+            }
+        }
+        return result
+    }
+
     public func prefillChunked(tokens: ArraySlice<Int32>,
                                startPosition: Int,
                                outputMode: PrefillOutputMode,

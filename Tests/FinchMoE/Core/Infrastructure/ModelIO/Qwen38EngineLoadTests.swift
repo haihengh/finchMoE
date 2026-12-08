@@ -1394,6 +1394,54 @@ import FinchMoEValidationSupport
         }
     }
 
+    /// A checkpoint split must be invisible to the prefill: the same tokens
+    /// through the checkpointed overload land the same logits bitwise as a
+    /// plain chunked prefill, and the callback sees the requested position
+    /// with a checkpoint parked exactly there.
+    @Test func checkpointedPrefillMatchesAPlainPrefill() async throws {
+        let model = try await Qwen38EngineLoadTests.loadToy38()
+        let vocab = Qwen38EngineLoadTests.Toy38.vocab
+        let tokens = (0..<20).map { Int32(3 + $0) }
+        let cut = 12
+
+        func run(checkpointed: Bool) async throws -> (logits: [Float16], sawCut: Bool) {
+            let runner = try Self.makeRunner(model)
+            let logits = try #require(model.device.makeBuffer(
+                length: vocab * MemoryLayout<Float16>.size,
+                options: .storageModeShared))
+            var sawCut = false
+            let result: PrefillResult
+            if checkpointed {
+                result = try await runner.prefillChunked(
+                    tokens: tokens[...], startPosition: 0,
+                    outputMode: .logits, config: .defaultChunked,
+                    into: logits,
+                    checkpointPositions: [cut], captureStorage: .exact,
+                    onProgress: { _ in },
+                    onCheckpoint: { position, checkpoint in
+                        #expect(position == cut)
+                        #expect(checkpoint.position == cut)
+                        sawCut = true
+                    })
+            } else {
+                result = try await runner.prefillChunked(
+                    tokens: tokens[...], startPosition: 0,
+                    outputMode: .logits, config: .defaultChunked,
+                    into: logits, onProgress: { _ in })
+            }
+            #expect(result.newPosition == tokens.count)
+            runner.drainGPU()
+            let ptr = logits.contents().bindMemory(to: Float16.self, capacity: vocab)
+            return (Array(UnsafeBufferPointer(start: ptr, count: vocab)), sawCut)
+        }
+
+        let plain = try await run(checkpointed: false)
+        let split = try await run(checkpointed: true)
+        #expect(split.sawCut, "the checkpoint callback never fired")
+        #expect(split.logits == plain.logits,
+                "a checkpoint split must not change the final logits")
+    }
+
     // MARK: - Selector-less prefill
 
     /// Regression: chunked prefill must not trap when there is no QSA selector.
