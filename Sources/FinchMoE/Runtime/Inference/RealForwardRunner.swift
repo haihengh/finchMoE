@@ -1906,6 +1906,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                               chunkTokens: max(actualChunk, 1),
                                               maxContext: maxContext))
         for (spanIndex, span) in spans.enumerated() {
+            // Stop must reach a long prefill: without this check the whole
+            // request runs to the end and cancellation is only noticed by the
+            // decode loop. The last completed chunk is a valid prefix — its
+            // state is what a checkpointed retry resumes from.
+            try Task.checkCancellation()
             let lower = tokens.index(tokens.startIndex, offsetBy: span.tokenOffset)
             let upper = tokens.index(lower, offsetBy: span.tokenCount)
             let chunkPositions: ArraySlice<MRoPEPosition>? = multimodal.map {
