@@ -207,4 +207,60 @@ final class QSAIndexerState {
             memset(layers[i].cellCount.contents(), 0, layers[i].cellCount.length)
         }
     }
+
+    /// The positional part of the indexer state a checkpoint must carry: the
+    /// raw key timeline `[0, position)` and the pooled blocks `[0,
+    /// pooledBlocks)` for every full layer. `cells`/`cellCount` are per-step
+    /// selection scratch, rebuilt by the next prefill, so they are not state.
+    struct Checkpoint: Sendable {
+        let position: Int
+        let pooledBlocks: [Int]
+        let rawKeys: [Data]
+        let pooled: [Data]
+    }
+
+    func checkpoint(position: Int) -> Checkpoint {
+        // The raw-key buffers are the maxContext timeline; derive the bound
+        // from the allocation rather than storing maxContext a second time.
+        let rows = layers.first.map {
+            $0.rawKeys.length / MemoryLayout<Float16>.size / idxDim
+        } ?? 0
+        let clipped = max(0, min(position, rows))
+        let rawBytes = clipped * idxDim * MemoryLayout<Float16>.size
+        return Checkpoint(
+            position: clipped,
+            pooledBlocks: layers.map(\.pooledBlocks),
+            rawKeys: layers.map { layer in
+                Data(bytes: layer.rawKeys.contents(), count: rawBytes)
+            },
+            pooled: layers.enumerated().map { _, layer in
+                let blocks = max(0, min(layer.pooledBlocks, maxBlocks))
+                return Data(bytes: layer.pooled.contents(),
+                            count: blocks * idxDim * MemoryLayout<Float16>.size)
+            })
+    }
+
+    /// Restore the timeline prefix and the pooled block count. The rows past
+    /// the checkpoint stay stale until the branch's prefill overwrites them;
+    /// the kernels only read `[0, position)` and `[0, pooledBlocks)`.
+    func restore(_ checkpoint: Checkpoint, position: Int) {
+        precondition(checkpoint.rawKeys.count == layers.count
+                        && checkpoint.pooled.count == layers.count
+                        && checkpoint.pooledBlocks.count == layers.count,
+                     "QSA checkpoint layer count mismatch")
+        for i in layers.indices {
+            checkpoint.rawKeys[i].withUnsafeBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    memcpy(layers[i].rawKeys.contents(), base, raw.count)
+                }
+            }
+            checkpoint.pooled[i].withUnsafeBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    memcpy(layers[i].pooled.contents(), base, raw.count)
+                }
+            }
+            layers[i].pooledBlocks = max(0, min(checkpoint.pooledBlocks[i], maxBlocks))
+            memset(layers[i].cellCount.contents(), 0, layers[i].cellCount.length)
+        }
+    }
 }

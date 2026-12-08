@@ -1144,6 +1144,96 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         rdadviseAdaptivePositionBytes = 0
     }
 
+    /// A state-only checkpoint at a token boundary (Phase 7): everything a
+    /// branch needs to resume at `position` except the KV, which is positional
+    /// and stays in place. `restoreStateCheckpoint` rewinds the cursor.
+    ///
+    /// Text only: the mRoPE positions and vision mask are per-request, not
+    /// positional state, so a multimodal run cannot use a checkpoint.
+    public struct StateCheckpoint: Sendable {
+        public let position: Int
+        let decodePositionOffset: Int
+        let gdnRecurrent: [Data]
+        let gdnConv: [Data]
+        let pleConv: Data
+        let pleConvNext: Data
+        let pleTail: [(position: Int, token: Int32)]
+        let qsa: QSAIndexerState.Checkpoint?
+    }
+
+    /// Capture the recurrent state at the current cursor. The GPU is drained
+    /// first: a chunked prefill returns with its last chunk in flight.
+    public func captureStateCheckpoint() -> StateCheckpoint {
+        drainGPU()
+        let position = kv?.position ?? 0
+        return StateCheckpoint(
+            position: position,
+            decodePositionOffset: decodePositionOffset,
+            gdnRecurrent: gdnRecurrentState.map {
+                Data(bytes: $0.contents(), count: $0.length)
+            },
+            gdnConv: gdnConvState.map {
+                Data(bytes: $0.contents(), count: $0.length)
+            },
+            pleConv: Data(bytes: pleConvState.contents(), count: pleConvState.length),
+            pleConvNext: Data(bytes: pleConvStateNext.contents(),
+                              count: pleConvStateNext.length),
+            pleTail: pleHost?.checkpointTail() ?? [],
+            qsa: qsaState?.checkpoint(position: position))
+    }
+
+    /// Restore a checkpoint: the KV cursor moves back, the recurrent buffers
+    /// are copied in, and the PLE window and QSA timeline/counters follow.
+    /// The KV rows past `position` are stale until the branch's prefill
+    /// overwrites them; attention reads only `[0, position)`.
+    public func restoreStateCheckpoint(_ checkpoint: StateCheckpoint) throws {
+        // The state buffers are shared, and the branch that dirtied them may
+        // have left its last chunk in flight; the host copies below must not
+        // race it.
+        drainGPU()
+        guard let kv else {
+            throw PrefillError.prefillCursorMismatch(
+                "checkpoint restore requires an initialized KV cache")
+        }
+        guard checkpoint.position <= kv.position else {
+            throw PrefillError.prefillCursorMismatch(
+                "checkpoint at \(checkpoint.position) is past the KV cursor \(kv.position)")
+        }
+        guard checkpoint.gdnRecurrent.count == gdnRecurrentState.count,
+              checkpoint.gdnConv.count == gdnConvState.count,
+              (checkpoint.qsa == nil) == (qsaState == nil) else {
+            throw PrefillError.prefillCursorMismatch(
+                "checkpoint shape does not match this runner")
+        }
+        func copy(_ data: Data, into buffer: MTLBuffer) throws {
+            guard data.count == buffer.length else {
+                throw PrefillError.prefillCursorMismatch(
+                    "checkpoint slice \(data.count) B does not fit a \(buffer.length) B buffer")
+            }
+            guard data.count > 0 else { return }
+            data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(buffer.contents(), base, raw.count)
+                }
+            }
+        }
+        for (data, buffer) in zip(checkpoint.gdnRecurrent, gdnRecurrentState) {
+            try copy(data, into: buffer)
+        }
+        for (data, buffer) in zip(checkpoint.gdnConv, gdnConvState) {
+            try copy(data, into: buffer)
+        }
+        try copy(checkpoint.pleConv, into: pleConvState)
+        try copy(checkpoint.pleConvNext, into: pleConvStateNext)
+        if let qsa = checkpoint.qsa, let qsaState {
+            qsaState.restore(qsa, position: checkpoint.position)
+        }
+        pleHost?.restoreTail(checkpoint.pleTail)
+        kv.rewind(to: checkpoint.position)
+        decodePositionOffset = checkpoint.decodePositionOffset
+        resetTransientState()
+    }
+
     public private(set) var totalIoNanos: UInt64 = 0
     // Expert selection, which is CPU planning on the critical path. It sits
     // *outside* the `io` window -- `tIoStart` is read after this returns -- and

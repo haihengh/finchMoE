@@ -232,6 +232,21 @@ final class PLEHost {
         tail.removeAll(keepingCapacity: true)
     }
 
+    /// The live n-gram window, oldest first — the token sequence a state
+    /// checkpoint must carry beside the recurrent buffers. The window is
+    /// positional: restoring the wrong tokens would hash the branch's first
+    /// n-grams against them silently.
+    func checkpointTail() -> [(position: Int, token: Int32)] {
+        tail
+    }
+
+    /// Restore the window from a checkpoint. The same `record` invariants
+    /// apply afterwards: positions must increase, and the last entry must be
+    /// the checkpoint position the KV was rewound to.
+    func restoreTail(_ saved: [(position: Int, token: Int32)]) {
+        tail = Array(saved.suffix(geometry.ngramSize))
+    }
+
     // MARK: - Hash
 
     /// The n-gram context window at `position` (`set_input:1030-1037`).

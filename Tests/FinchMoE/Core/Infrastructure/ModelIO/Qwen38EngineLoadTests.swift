@@ -1261,6 +1261,80 @@ import FinchMoEValidationSupport
                 "chunk pooled \(chunkSel.pooledBlocks) blocks, decode pooled \(decodeSel.pooledBlocks)")
     }
 
+    // MARK: - State checkpoints (Phase 7)
+
+    /// A checkpoint captured after a prefix must let the runner fork a branch
+    /// even after the state was dirtied by another branch: prefix → capture →
+    /// branch A → restore → branch B must land bit-identical logits to a
+    /// fresh prefix → branch B. One comparison covers every piece of
+    /// positional state at once — the GDN recurrence and convolution windows,
+    /// the PLE token tail and its conv history, the QSA timeline and pooled
+    /// block count, and the KV cursor (prefill would refuse a stale cursor).
+    @Test func checkpointRestoreForksABranchExactly() async throws {
+        let model = try await Qwen38EngineLoadTests.loadToy38()
+        let vocab = Qwen38EngineLoadTests.Toy38.vocab
+        let prefix = [Int32](3..<9)
+        let branchA = [Int32](20..<24)
+        let branchB = [Int32](40..<44)
+
+        let read: (MTLBuffer) -> [Float16] = { buf in
+            let ptr = buf.contents().bindMemory(to: Float16.self, capacity: vocab)
+            return Array(UnsafeBufferPointer(start: ptr, count: vocab))
+        }
+        func makeLogits() throws -> MTLBuffer {
+            try #require(model.device.makeBuffer(
+                length: vocab * MemoryLayout<Float16>.size,
+                options: .storageModeShared))
+        }
+        func prefill(_ runner: RealForwardRunner, _ span: [Int32],
+                     from start: Int, into logits: MTLBuffer) async throws -> Int {
+            let result = try await runner.prefillChunked(
+                tokens: span[...], startPosition: start,
+                outputMode: .logits, config: .defaultChunked,
+                into: logits, onProgress: { _ in })
+            return result.newPosition
+        }
+
+        // The reference: prefix and branch B back to back on a fresh context.
+        let reference = try Self.makeRunner(model)
+        let referenceLogits = try makeLogits()
+        let refPrefixEnd = try await prefill(reference, prefix, from: 0,
+                                             into: referenceLogits)
+        #expect(refPrefixEnd == prefix.count)
+        let refEnd = try await prefill(reference, branchB, from: prefix.count,
+                                       into: referenceLogits)
+        #expect(refEnd == prefix.count + branchB.count)
+        reference.drainGPU()
+        let want = read(referenceLogits)
+
+        // The fork: the same prefix, checkpointed, dirtied on another branch,
+        // restored, then branch B.
+        let runner = try Self.makeRunner(model)
+        let logits = try makeLogits()
+        let forkPrefixEnd = try await prefill(runner, prefix, from: 0,
+                                              into: logits)
+        #expect(forkPrefixEnd == prefix.count)
+
+        let checkpoint = runner.captureStateCheckpoint()
+        #expect(checkpoint.position == prefix.count,
+                "checkpoint at \(checkpoint.position), expected \(prefix.count)")
+
+        let dirtyEnd = try await prefill(runner, branchA, from: prefix.count,
+                                         into: logits)
+        #expect(dirtyEnd == prefix.count + branchA.count)
+
+        try runner.restoreStateCheckpoint(checkpoint)
+
+        let branchEnd = try await prefill(runner, branchB, from: prefix.count,
+                                          into: logits)
+        #expect(branchEnd == prefix.count + branchB.count)
+        runner.drainGPU()
+        let got = read(logits)
+
+        #expect(got == want,
+                "a restored branch diverges from a fresh prefix + branch run")
+    }
+
     // MARK: - Selector-less prefill
 
     /// Regression: chunked prefill must not trap when there is no QSA selector.
