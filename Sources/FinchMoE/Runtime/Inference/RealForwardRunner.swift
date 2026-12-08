@@ -531,6 +531,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// The per-request decision, set for the duration of `prefillChunked`.
     private var prefillNoCacheActive = false
 
+    /// The cross-layer ring's per-request decision: on for a long prefill
+    /// (the whole call, not the chunk — the Auto planner's chunks are smaller
+    /// than the ring's floor). Set in `prefillChunked`; decode never uses it.
+    private var prefillRingActive = false
+
     /// The host tier the request planner prices against, probed from the
     /// process rather than configured: the volume the install lives on and
     /// whether the expert streamer bypasses the page cache
@@ -1856,6 +1861,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         let previousNoCache = prefillNoCacheActive
         prefillNoCacheActive = bypassPageCache
         defer { prefillNoCacheActive = previousNoCache }
+        let previousRing = prefillRingActive
+        prefillRingActive = Model.prefillRingEnabled
+            && tokens.count >= Model.prefillRingMinTokens
+        defer { prefillRingActive = previousRing }
         if let multimodal {
             try validateMultimodal(multimodal, tokenCount: tokens.count)
             guard startPosition == 0 else {
@@ -3658,13 +3667,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             }
         }
 
+        let ringActive = prefillRingActive && model.ringIsActive
+        if ringActive {
+            // The ring reads the whole layer table; count those bytes the way
+            // the slot path counts a miss per expert.
+            totalPrefillExpertMisses &+= UInt64(cfg.numExperts)
+        }
         let routedTileScheduler = PrefillRoutedTileScheduler(config: schedulerConfig)
         for (tileIndex, tile) in routes.tiles.enumerated() {
             let expertIDs = try PrefillStreamedTileBinding.expertIDs(
                 forTile: tileIndex,
                 routes: routes)
             var plannedFetch: RoutedExpertFetchPlan?
-            if !pendingTiles.isEmpty {
+            if ringActive {
+                // Ring tiles carry no slot plan: the layer's segment is
+                // stable while its tiles run, so tiles pipeline to the depth
+                // bound without the scheduler's drain-before-issue.
+            } else if !pendingTiles.isEmpty {
                 let pendingAssignedSlots = pendingTiles.flatMap(\.fetch.plannedAssignedSlots)
                 if !pendingAssignedSlots.isEmpty {
                     let pendingSlots = Set(pendingAssignedSlots)
@@ -3727,7 +3746,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 routes: routes,
                 plannedFetch: plannedFetch,
                 avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)),
-                noCache: prefillNoCacheActive)
+                noCache: prefillNoCacheActive,
+                ring: ringActive)
             try fetch.binding.validateCoversPairs(routes.sortedPairs,
                                                   pairStart: Int(tile.pairStart),
                                                   pairCount: Int(tile.pairCount))
@@ -5920,13 +5940,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             }
         }
 
+        let ringActive = prefillRingActive && model.ringIsActive
+        if ringActive {
+            // The ring reads the whole layer table; count those bytes the way
+            // the slot path counts a miss per expert.
+            totalPrefillExpertMisses &+= UInt64(cfg.numExperts)
+        }
         let routedTileScheduler = PrefillRoutedTileScheduler(config: schedulerConfig)
         for (tileIndex, tile) in routes.tiles.enumerated() {
             let expertIDs = try PrefillStreamedTileBinding.expertIDs(
                 forTile: tileIndex,
                 routes: routes)
             var plannedFetch: RoutedExpertFetchPlan?
-            if !pendingTiles.isEmpty {
+            if ringActive {
+                // Ring tiles carry no slot plan: the layer's segment is
+                // stable while its tiles run, so tiles pipeline to the depth
+                // bound without the scheduler's drain-before-issue.
+            } else if !pendingTiles.isEmpty {
                 let pendingAssignedSlots = pendingTiles.flatMap(\.fetch.plannedAssignedSlots)
                 if !pendingAssignedSlots.isEmpty {
                     let pendingSlots = Set(pendingAssignedSlots)
@@ -5989,7 +6019,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 routes: routes,
                 plannedFetch: plannedFetch,
                 avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)),
-                noCache: prefillNoCacheActive)
+                noCache: prefillNoCacheActive,
+                ring: ringActive)
             try fetch.binding.validateCoversPairs(routes.sortedPairs,
                                                   pairStart: Int(tile.pairStart),
                                                   pairCount: Int(tile.pairCount))

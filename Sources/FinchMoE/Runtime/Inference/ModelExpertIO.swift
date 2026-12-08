@@ -253,6 +253,23 @@ extension Model {
     public static let prefillRingEnabled =
         ProcessInfo.processInfo.environment["FQ_PREFILL_RING"] == "1"
 
+    /// Whether the ring is on and healthy. The tile loops consult this per
+    /// tile, so it takes the streamer queue only to read the disabled flag.
+    /// A cache that can already hold a whole layer table (the 256-slot
+    /// resident mode) makes the ring redundant — and its whole-table reads
+    /// would only add traffic — so the ring stands down there.
+    public var ringIsActive: Bool {
+        guard Self.prefillRingEnabled else { return false }
+        guard case .pread(let slots) = streamingMode,
+              slots < packedExpertsLayout.expertsPerLayer else { return false }
+        return !streamersQueue.sync(execute: { streamersBox.ringDisabled })
+    }
+
+    /// Below this many tokens a prefill keeps the slot path. The ring reads a
+    /// whole layer table per chunk whatever the chunk's size, so a resumed
+    /// 29-token suffix pays ~1.5× the bytes for no overlap to hide.
+    public static let prefillRingMinTokens = 2_048
+
     /// A segment holds one layer's whole expert file. The cap keeps an
     /// accidental 3.8-shaped file (1.35 GB) from taking 2.7 GB on a host
     /// where the A/B was not meant to run; the knob is opt-in.

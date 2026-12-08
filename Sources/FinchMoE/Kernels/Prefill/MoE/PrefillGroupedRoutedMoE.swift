@@ -246,9 +246,39 @@ public struct PrefillStreamedTileBinding: Sendable, Equatable {
                                            routes: PrefillMoEGroupedRoutes,
                                            plannedFetch: RoutedExpertFetchPlan? = nil,
                                            avoidingSlots: Set<Int> = [],
-                                           noCache: Bool = false) async throws
+                                           noCache: Bool = false,
+                                           ring: Bool = false) async throws
         -> PrefillStreamedTileFetchResult {
         let expertIDs = try expertIDs(forTile: tileIndex, routes: routes)
+        // The cross-layer ring already holds the layer's whole file, so every
+        // tile binds straight out of the segment: no cache plan, no slots, no
+        // read. A fill failure disables the ring for the process and falls
+        // through to the slot path below.
+        if ring && model.ringIsActive {
+            do {
+                if let views = try model.ringExpertViews(layer: layer,
+                                                         experts: expertIDs) {
+                    // Fill the next layer while this layer's tiles compute.
+                    // The first tile starts it; later tiles see the segment
+                    // already claimed and no-op.
+                    if layer + 1 < model.config.numLayers {
+                        try? model.beginRingFill(layer: layer + 1)
+                    }
+                    let binding = try PrefillStreamedTileBinding(
+                        expertIDs: expertIDs, views: views)
+                    return PrefillStreamedTileFetchResult(
+                        expertIDs: expertIDs,
+                        binding: binding,
+                        usedPlannedFetch: false,
+                        plannedHits: 0,
+                        plannedMissIndices: [],
+                        plannedAssignedSlots: [],
+                        plannedMissSlots: [])
+                }
+            } catch {
+                model.disableRing()
+            }
+        }
         let plan = try plannedFetch ?? model.planRoutedExpertsCached(layer: layer,
                                                                      experts: expertIDs,
                                                                      avoidingSlots: avoidingSlots)
