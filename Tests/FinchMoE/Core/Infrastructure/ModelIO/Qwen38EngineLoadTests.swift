@@ -1469,6 +1469,54 @@ import FinchMoEValidationSupport
                 "a checkpoint split must not change the final logits")
     }
 
+    /// A reply point is the positional state plus the logits row that samples
+    /// the next token. Restoring both and replaying the same tokens must
+    /// reproduce the original run's logits bitwise (exact storage) — that is
+    /// what makes mid-reply regeneration possible without re-prefilling.
+    @Test func aReplyPointRestoresStateAndLogitsExactly() async throws {
+        let model = try await Qwen38EngineLoadTests.loadToy38()
+        let vocab = Qwen38EngineLoadTests.Toy38.vocab
+        let runner = try Self.makeRunner(
+            model,
+            configuration: RuntimeConfiguration(forceLogitsHead: true))
+        let logits = try #require(model.device.makeBuffer(
+            length: vocab * MemoryLayout<Float16>.size,
+            options: .storageModeShared))
+        let restored = try #require(model.device.makeBuffer(
+            length: vocab * MemoryLayout<Float16>.size,
+            options: .storageModeShared))
+        func read(_ buffer: MTLBuffer) -> [Float16] {
+            let ptr = buffer.contents().bindMemory(to: Float16.self, capacity: vocab)
+            return Array(UnsafeBufferPointer(start: ptr, count: vocab))
+        }
+
+        // Two steps, then the reply point: state at position 2, logits row
+        // for the token that follows.
+        try await runner.produce(token: 5, position: 0, into: logits)
+        try await runner.produce(token: 6, position: 1, into: logits)
+        let checkpoint = runner.captureStateCheckpoint(storage: .exact)
+        let saved = Data(bytes: logits.contents(), count: logits.length)
+        let savedRow: [Float16] = saved.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: Float16.self)
+            return Array(UnsafeBufferPointer(start: ptr.baseAddress, count: vocab))
+        }
+
+        // Run on: the final row is what a replay from the point must match.
+        try await runner.produce(token: 7, position: 2, into: logits)
+        try await runner.produce(token: 8, position: 3, into: logits)
+        try await runner.produce(token: 9, position: 4, into: logits)
+        let expected = read(logits)
+
+        try runner.restoreReplyPoint(checkpoint, logits: saved, into: restored)
+        #expect(read(restored) == savedRow,
+                "restore must write the saved logits row back")
+        try await runner.produce(token: 7, position: 2, into: restored)
+        try await runner.produce(token: 8, position: 3, into: restored)
+        try await runner.produce(token: 9, position: 4, into: restored)
+        #expect(read(restored) == expected,
+                "replaying the same tokens from a reply point must reproduce the logits")
+    }
+
     // MARK: - Selector-less prefill
 
     /// Regression: chunked prefill must not trap when there is no QSA selector.

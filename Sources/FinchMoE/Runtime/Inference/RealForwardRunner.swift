@@ -1141,6 +1141,25 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         resetTransientState()
     }
 
+    /// Restore a mid-reply restart point: the positional state plus the logits
+    /// row that generated the next token. Used by `runRawCompletion`'s
+    /// reply-point start. The caller samples from `logitsBuffer` next and
+    /// replays no prefill.
+    public func restoreReplyPoint(_ checkpoint: StateCheckpoint,
+                                  logits: Data,
+                                  into logitsBuffer: MTLBuffer) throws {
+        guard logits.count == logitsBuffer.length else {
+            throw PrefillError.prefillCursorMismatch(
+                "reply-point logits are \(logits.count) B; the buffer holds \(logitsBuffer.length) B")
+        }
+        try restoreStateCheckpoint(checkpoint)
+        logits.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(logitsBuffer.contents(), base, raw.count)
+            }
+        }
+    }
+
     private func resetTransientState() {
         prefillChunkState.reset()
         rdadviseSkipUntilPosition = -1

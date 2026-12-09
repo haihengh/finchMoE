@@ -17,6 +17,26 @@ public enum RawCompletionStart: Sendable, Equatable {
     case resume(cachedPromptTokens: Int)
 }
 
+/// A mid-reply restart: the runner state plus the logits row that generated
+/// the next token. `checkpoint.position` must equal the length of the true
+/// token stream being resumed (the KV is rewound there), and the logits are
+/// exactly the buffer `sampleOnce` would have read at that point.
+///
+/// Reply pages are captured during decode (`replyPointInterval`); the
+/// producer must run the logits head, because the fused head never writes the
+/// row. Restoring replays no prefill at all: the first token is sampled from
+/// the saved row, and decode continues from the restored state.
+public struct ReplyPointResume: Sendable {
+    public let checkpoint: RealForwardRunner.StateCheckpoint
+    public let logits: Data
+
+    public init(checkpoint: RealForwardRunner.StateCheckpoint,
+                logits: Data) {
+        self.checkpoint = checkpoint
+        self.logits = logits
+    }
+}
+
 public struct RawDecodeResult: Sendable {
     public let prefillTokens: Int
     public let cachedPromptTokens: Int
@@ -150,6 +170,13 @@ public func runRawCompletion(producer: any LogitProducer,
                              onPrefillCheckpoint: ((Int, RealForwardRunner.StateCheckpoint) -> Void)? = nil,
                              prefillLogitsDumpPath: String? = nil,
                              start: RawCompletionStart = .reset,
+                             replyPoint: ReplyPointResume? = nil,
+                             replyPointInterval: Int = 0,
+                             replyPointStorage: RealForwardRunner.StateCheckpointStorage = .int8,
+                             onReplyPoint: ((_ position: Int,
+                                             _ tokenIDs: [Int32],
+                                             _ checkpoint: RealForwardRunner.StateCheckpoint,
+                                             _ logits: Data) -> Void)? = nil,
                              shouldStop: () -> Bool = { false },
                              onProgress: (RawDecodeProgress) -> Void) async throws -> RawDecodeResult {
     try config.validate()
@@ -178,6 +205,32 @@ public func runRawCompletion(producer: any LogitProducer,
         }
         cachedPromptTokens = count
     }
+    if let replyPoint {
+        guard case .reset = start else {
+            throw GeneratorError.invalidContinuation(
+                "a reply-point resume starts from the runner's saved state; do not also pass a cache start")
+        }
+        guard producer is RealForwardRunner else {
+            throw GeneratorError.invalidContinuation(
+                "a reply-point resume requires the real runner")
+        }
+        guard replyPoint.checkpoint.position == promptIds.count else {
+            throw GeneratorError.invalidContinuation(
+                "reply point is at \(replyPoint.checkpoint.position) but the prompt stream has \(promptIds.count) tokens")
+        }
+        guard !fusedGreedy else {
+            throw PrefillError.unsupportedPrefillSeed(
+                "a reply-point resume needs the logits head; the fused head never writes the row")
+        }
+        guard replyPoint.logits.count == scratch.logits.length else {
+            throw GeneratorError.invalidContinuation(
+                "reply-point logits are \(replyPoint.logits.count) B; the scratch row is \(scratch.logits.length) B")
+        }
+        guard multimodal == nil else {
+            throw PrefillError.multimodalUnsupported(
+                "a multimodal prompt cannot resume from a reply point")
+        }
+    }
     if let multimodal {
         guard cachedPromptTokens == 0 else {
             throw PrefillError.multimodalUnsupported(
@@ -200,77 +253,98 @@ public func runRawCompletion(producer: any LogitProducer,
                                              maxNew: config.maxNewTokens,
                                              maxContext: context.maxContext)
     }
-    switch start {
-    case .reset:
-        producer.reset()
-    case .resume:
-        let continuable = producer as! any ContinuableLogitProducer
-        try continuable.prepareForContinuation(expectedPosition: cachedPromptTokens)
+    if let replyPoint, let runner = producer as? RealForwardRunner {
+        // No `reset()` here: it would clear the KV the point's state is
+        // relative to. Restore rewinds the cursor and writes the state and
+        // the logits row back.
+        try runner.restoreReplyPoint(replyPoint.checkpoint,
+                                     logits: replyPoint.logits,
+                                     into: scratch.logits)
+    } else {
+        switch start {
+        case .reset:
+            producer.reset()
+        case .resume:
+            let continuable = producer as! any ContinuableLogitProducer
+            try continuable.prepareForContinuation(expectedPosition: cachedPromptTokens)
+        }
     }
     let prefillStart = Date()
     var position = cachedPromptTokens
     var prefillSeed: PrefillSeed?
     let prefillTokens = promptIds[cachedPromptTokens...]
-    switch prefillConfig.mode {
-    case .chunked where producer is any ChunkedPrefillRunner:
-        let chunked = producer as! any ChunkedPrefillRunner
-        let mode: PrefillOutputMode = fusedGreedy ? .greedyIfAvailable : .logits
-        // Checkpoints are state + cursor, so they are meaningless on an
-        // image-conditioned prompt (its mRoPE timeline and vision mask are
-        // per-request), and a producer that is not the real runner has no
-        // state to capture.
-        let checkpoints = multimodal == nil ? prefillCheckpointPositions : []
-        let result: PrefillResult
-        if let runner = producer as? RealForwardRunner,
-           let onPrefillCheckpoint, !checkpoints.isEmpty {
-            result = try await runner.prefillChunked(
-                tokens: prefillTokens,
-                startPosition: position,
-                outputMode: mode,
-                config: prefillConfig,
-                into: scratch.logits,
-                checkpointPositions: checkpoints,
-                onProgress: { done in
+    if replyPoint != nil {
+        // The restored KV backs the whole stream, and the saved row is the
+        // first token's distribution: no prefill runs at all. `history` still
+        // has to name every KV-backed token — the sampler reads it for the
+        // repetition penalty and the decode result reports it as the stream
+        // the cache holds.
+        position = promptIds.count
+        prefillSeed = .logitsWritten
+        history = Array(promptIds)
+        onProgress(.prefill(done: promptIds.count, total: promptIds.count))
+    } else {
+        switch prefillConfig.mode {
+        case .chunked where producer is any ChunkedPrefillRunner:
+            let chunked = producer as! any ChunkedPrefillRunner
+            let mode: PrefillOutputMode = fusedGreedy ? .greedyIfAvailable : .logits
+            // Checkpoints are state + cursor, so they are meaningless on an
+            // image-conditioned prompt (its mRoPE timeline and vision mask are
+            // per-request), and a producer that is not the real runner has no
+            // state to capture.
+            let checkpoints = multimodal == nil ? prefillCheckpointPositions : []
+            let result: PrefillResult
+            if let runner = producer as? RealForwardRunner,
+               let onPrefillCheckpoint, !checkpoints.isEmpty {
+                result = try await runner.prefillChunked(
+                    tokens: prefillTokens,
+                    startPosition: position,
+                    outputMode: mode,
+                    config: prefillConfig,
+                    into: scratch.logits,
+                    checkpointPositions: checkpoints,
+                    onProgress: { done in
+                        onProgress(.prefill(done: cachedPromptTokens + done,
+                                            total: promptIds.count))
+                    },
+                    onCheckpoint: onPrefillCheckpoint)
+            } else {
+                result = try await chunked.prefillChunked(tokens: prefillTokens,
+                                                          startPosition: position,
+                                                          outputMode: mode,
+                                                          config: prefillConfig,
+                                                          into: scratch.logits,
+                                                          onProgress: { done in
                     onProgress(.prefill(done: cachedPromptTokens + done,
                                         total: promptIds.count))
-                },
-                onCheckpoint: onPrefillCheckpoint)
-        } else {
-            result = try await chunked.prefillChunked(tokens: prefillTokens,
-                                                      startPosition: position,
-                                                      outputMode: mode,
-                                                      config: prefillConfig,
-                                                      into: scratch.logits,
-                                                      onProgress: { done in
-                onProgress(.prefill(done: cachedPromptTokens + done,
-                                    total: promptIds.count))
-            }, multimodal: multimodal)
-        }
-        if mode == .logits, result.seed != .logitsWritten {
-            throw PrefillError.unsupportedPrefillSeed(
-                "RawCompletion chunked prefill requested logits but producer returned \(result.seed)")
-        }
-        if case .greedyToken = result.seed, !config.isPureGreedy {
-            throw PrefillError.unsupportedPrefillSeed(
-                "RawCompletion chunked prefill returned a greedy token for a sampling config")
-        }
-        position = result.newPosition
-        prefillSeed = result.seed
-        history.append(contentsOf: prefillTokens)
-    case .chunked:
-        throw PrefillError.chunkedUnsupported(
-            PrefillError.chunkedRequiresChunkedRunnerReason)
-    case .off:
-        guard multimodal == nil else {
-            throw PrefillError.multimodalUnsupported(
-                "multimodal prompts require chunked prefill")
-        }
-        for t in prefillTokens {
-            try Task.checkCancellation()
-            try await producer.produce(token: t, position: position, into: scratch.logits)
-            position += 1
-            history.append(t)
-            onProgress(.prefill(done: position, total: promptIds.count))
+                }, multimodal: multimodal)
+            }
+            if mode == .logits, result.seed != .logitsWritten {
+                throw PrefillError.unsupportedPrefillSeed(
+                    "RawCompletion chunked prefill requested logits but producer returned \(result.seed)")
+            }
+            if case .greedyToken = result.seed, !config.isPureGreedy {
+                throw PrefillError.unsupportedPrefillSeed(
+                    "RawCompletion chunked prefill returned a greedy token for a sampling config")
+            }
+            position = result.newPosition
+            prefillSeed = result.seed
+            history.append(contentsOf: prefillTokens)
+        case .chunked:
+            throw PrefillError.chunkedUnsupported(
+                PrefillError.chunkedRequiresChunkedRunnerReason)
+        case .off:
+            guard multimodal == nil else {
+                throw PrefillError.multimodalUnsupported(
+                    "multimodal prompts require chunked prefill")
+            }
+            for t in prefillTokens {
+                try Task.checkCancellation()
+                try await producer.produce(token: t, position: position, into: scratch.logits)
+                position += 1
+                history.append(t)
+                onProgress(.prefill(done: position, total: promptIds.count))
+            }
         }
     }
 
@@ -366,11 +440,26 @@ public func runRawCompletion(producer: any LogitProducer,
         try await producer.produce(token: tokenID, position: position, into: scratch.logits)
         position += 1
         uncommittedBoundaryTokenIDs.removeAll(keepingCapacity: true)
+        if let onReplyPoint, replyPointInterval > 0,
+           generated % replyPointInterval == 0,
+           generated < config.maxNewTokens,
+           let runner = producer as? RealForwardRunner,
+           !fusedGreedy {
+            // `produce` guarantees completion: the state is exactly at
+            // `position` (the prefix just written) and the logits row is the
+            // one that will sample the next token.
+            let checkpoint = runner.captureStateCheckpoint(storage: replyPointStorage)
+            let logits = Data(bytes: scratch.logits.contents(),
+                              count: scratch.logits.length)
+            onReplyPoint(position, history, checkpoint, logits)
+        }
     }
 
     return RawDecodeResult(prefillTokens: promptIds.count,
-                           cachedPromptTokens: cachedPromptTokens,
-                           computedPrefillTokens: computedPrefillTokens,
+                           cachedPromptTokens: replyPoint != nil
+                               ? promptIds.count : cachedPromptTokens,
+                           computedPrefillTokens: replyPoint != nil
+                               ? 0 : computedPrefillTokens,
                            prefillSeconds: prefillSeconds,
                            newTokens: generated,
                            decodeSeconds: Date().timeIntervalSince(decodeStart),
