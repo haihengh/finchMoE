@@ -1,0 +1,16 @@
+Phase 3 tiled MoE — corrected kernels, 2026-12-07
+Qwen4 35B 4-bit, release engine build, prefill only (maxNew=1), greedy.
+
+The 2026-12-06 tile was broken (scalar thread_position_in_threadgroup ->
+only lane_m 0 computed; divergent early returns -> partly uninitialized
+tiles). The old -3.9%/+3.0%/+6.2% walls were NaN runs whose routing
+collapsed. Corrected kernels are bit-identical (0/248,320 logits;
+Qwen3.6 and Qwen4).
+
+Corrected wall, one interleaved pair each:
+  2.9K (ctx 4,096): scalar 15.02 s, tiled 21.17 s   +41%
+  8K   (ctx 16,384): scalar 40.69 s, tiled 68.73 s   +69%
+
+Verdict: park the tiled path. Its premise (near-parity bit-identical
+base tile) was false; a gather redesign would have to recover 40-70%
+before earning anything on this I/O-bound streamed geometry.

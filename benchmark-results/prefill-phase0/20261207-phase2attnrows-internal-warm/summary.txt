@@ -1,0 +1,44 @@
+Phase 2 attention-row batch — interleaved A/B (off / on)
+2026-12-07, Qwen4 35B 4-bit (internal SSD), FinchApp vendored engine,
+debug build. Chunk 1,024 (default), prefill only (maxNew=1), greedy,
+warmup + 3 measured rounds, off/on alternating, one fresh process per run.
+FQ_ATTN_ROW_BATCH=0 (off) vs unset (on, 256-row batches).
+
+Prefill wall (s)        off        on       delta
+  2.9K (ctx 4,096)   19.93     19.31
+                     19.87     19.41
+                     19.81     19.52
+  mean               19.87     19.41      -2.30%
+
+  8K (ctx 16,384)    55.64     53.48
+                     56.40     53.58
+                     55.46     53.56
+  mean               55.83     53.54      -4.11%
+
+  32K (ctx 32,768)  202.04    194.45
+                    200.79    194.78
+                    201.13    194.61
+  mean              201.32    194.61      -3.33%
+
+Expert bytes are identical between modes (the batch changes no I/O).
+
+Numerics: prefill logits (2.9K prompt, chunk 1,024) are bit-identical
+on/off — 0 of 248,320 differ; a two-run off control is also 0. The M3.4
+chunk-vs-decode test passes bitwise with the batch on. The new kernels
+keep the decode per-threadgroup body and only move the row index into
+the grid, so this is the expected identity.
+
+Memory: the batch partials are [256][heads][chunks] fp32 in the chunk
+scratch — 64 MiB on Qwen4 (16 heads x 16 chunks x 256 dim), 96 MiB on
+3.8 125B (24 heads) — independent of chunk size (the loop tiles to 256
+rows).
+
+Note: absolute walls are this app-engine debug binary's; the earlier
+Phase 2/4 absolute rows came from the engine repo's build, so compare
+the deltas, not the levels.
+
+Release confirmation (engine repo, .build/release, one interleaved pair
+per cell):
+  8K   47.36 -> 45.59 s   -3.74%
+  32K 172.69 -> 165.63 s  -4.09%
+Same direction and magnitude as the debug app sweep.
