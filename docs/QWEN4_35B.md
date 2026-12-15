@@ -126,11 +126,53 @@ columns are what the app sees with a cache that fits.
   correct but leaves an unused helper in the answer; Qwen3.6 3-bit is clean
   and correct.
 
-This is a small sample, not a benchmark suite. It suggests the Qwen4 4-bit
-build is the quality pick and that 3-bit Qwen4 is more quantization-sensitive
-than the 3.6 3-bit build. The vendor positions Qwen4-35B-A3B near
-Qwen3.8-Flash-Next-125B; the 4-bit sample is consistent with a strong model,
-but a larger evaluation set is needed before drawing broad conclusions.
+This is a small sample, not a benchmark suite. It points to the Qwen4 4-bit
+build as the quality pick and to 3-bit Qwen4 as more quantization-sensitive
+than the 3.6 3-bit build. The full EvalPlus HumanEval run below confirms that
+split.
+
+## HumanEval
+
+EvalPlus HumanEval, greedy, 164 problems, the same frozen server protocol used
+for the 3.6 and 3.8 cells: system "You are a helpful assistant good at
+coding.", one sample, top_p 0.95, 768-token cap, 4,096 context. Both Qwen4
+cells generated 164/164 samples — no exclusions or missing tasks.
+
+| model | HumanEval base pass@1 | HumanEval+ pass@1 |
+|---|---:|---:|
+| Qwen4 35B 4-bit | **89.6% (147/164)** | **86.0% (141/164)** |
+| Qwen4 35B 3-bit | **84.1% (138/164)** | **81.1% (133/164)** |
+| Qwen3.6 35B 4-bit | 90.9% (149/164) | 87.8% (144/164) |
+| Qwen3.6 35B 3-bit | 90.9% (149/164) | 86.6% (142/164) |
+| Qwen3.8 Flash-Next 125B 4-bit | 94.5% (155/164) | 92.1% (151/164) |
+
+The Qwen3.6 and Qwen3.8 rows are the published reference cells from the
+finchMoE README; the Qwen4 cells were run on the current 36 GB host from the
+internal-SSD copies. The protocol is identical, but generation-host differences
+can affect the length-capped tail, so read small deltas with that in mind.
+
+- **Qwen4 4-bit is at Qwen3.6-35B coding quality, not above it.** It is 2
+  problems (1.2 pt) below the 3.6 4-bit base score and 3 problems (1.8 pt) below
+  HumanEval+. The binomial standard error at p≈0.9, n=164 is ~2.2 points, so
+  this is a wash: it gains 7 problems the 3.6 4-bit cell missed (62, 99, 113,
+  124, 129, 147, 160) and loses 9 (25, 39, 63, 67, 81, 103, 110, 127, 137).
+- **Qwen4 3-bit is a real regression.** It is 11 problems (6.7 pt) below the
+  3.6 3-bit base score and 9 problems (5.5 pt) below HumanEval+ — roughly three
+  standard errors. It gains only 5 problems and loses 16 relative to the 3.6
+  3-bit cell. The 4-bit build is the quality pick; 3-bit is the smaller/faster
+  build and should be treated as such.
+- **The vendor “near 125B” positioning is not supported by this coding
+  benchmark.** Qwen4 4-bit is 8 problems (4.9 pt) below Qwen3.8-125B base and
+  10 problems (6.1 pt) below HumanEval+.
+- The stable hard core — 32, 93, 130, 132, 145, 163 — fails in every model; it
+  is model difficulty, not the Qwen4 port. A few failures have an empty
+  fail-test list (1 in the 4-bit cell, 3 in the 3-bit cell, including the
+  shared 32), the crash/truncation signature; there are no excluded tasks and
+  no missing samples. The 3-bit cell's 16 lost problems relative to the 3.6
+  3-bit cell (39, 57, 59, 65, 83, 86, 89, 95, 109, 114, 120, 124, 125, 126,
+  127, 137) are the quantization-sensitive tail.
+
+Artifacts: `finchMoE/quality/humaneval/finchmoe-qwen4-{4bit,3bit}_openai_temp_0.0*`.
 
 The vision tower is present and passes the app's vision-capable probe, but
 the benchmark above is text-only: the local OpenAI-compatible server does not
