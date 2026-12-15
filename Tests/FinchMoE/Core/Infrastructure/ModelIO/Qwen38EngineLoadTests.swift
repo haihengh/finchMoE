@@ -1261,6 +1261,262 @@ import FinchMoEValidationSupport
                 "chunk pooled \(chunkSel.pooledBlocks) blocks, decode pooled \(decodeSel.pooledBlocks)")
     }
 
+    // MARK: - State checkpoints (Phase 7)
+
+    /// A checkpoint captured after a prefix must let the runner fork a branch
+    /// even after the state was dirtied by another branch: prefix → capture →
+    /// branch A → restore → branch B must land bit-identical logits to a
+    /// fresh prefix → branch B. One comparison covers every piece of
+    /// positional state at once — the GDN recurrence and convolution windows,
+    /// the PLE token tail and its conv history, the QSA timeline and pooled
+    /// block count, and the KV cursor (prefill would refuse a stale cursor).
+    @Test func checkpointRestoreForksABranchExactly() async throws {
+        let model = try await Qwen38EngineLoadTests.loadToy38()
+        let vocab = Qwen38EngineLoadTests.Toy38.vocab
+        let prefix = [Int32](3..<9)
+        let branchA = [Int32](20..<24)
+        let branchB = [Int32](40..<44)
+
+        let read: (MTLBuffer) -> [Float16] = { buf in
+            let ptr = buf.contents().bindMemory(to: Float16.self, capacity: vocab)
+            return Array(UnsafeBufferPointer(start: ptr, count: vocab))
+        }
+        func makeLogits() throws -> MTLBuffer {
+            try #require(model.device.makeBuffer(
+                length: vocab * MemoryLayout<Float16>.size,
+                options: .storageModeShared))
+        }
+        func prefill(_ runner: RealForwardRunner, _ span: [Int32],
+                     from start: Int, into logits: MTLBuffer) async throws -> Int {
+            let result = try await runner.prefillChunked(
+                tokens: span[...], startPosition: start,
+                outputMode: .logits, config: .defaultChunked,
+                into: logits, onProgress: { _ in })
+            return result.newPosition
+        }
+
+        // The reference: prefix and branch B back to back on a fresh context.
+        let reference = try Self.makeRunner(model)
+        let referenceLogits = try makeLogits()
+        let refPrefixEnd = try await prefill(reference, prefix, from: 0,
+                                             into: referenceLogits)
+        #expect(refPrefixEnd == prefix.count)
+        let refEnd = try await prefill(reference, branchB, from: prefix.count,
+                                       into: referenceLogits)
+        #expect(refEnd == prefix.count + branchB.count)
+        reference.drainGPU()
+        let want = read(referenceLogits)
+
+        // The fork: the same prefix, checkpointed, dirtied on another branch,
+        // restored, then branch B.
+        let runner = try Self.makeRunner(model)
+        let logits = try makeLogits()
+        let forkPrefixEnd = try await prefill(runner, prefix, from: 0,
+                                              into: logits)
+        #expect(forkPrefixEnd == prefix.count)
+
+        let checkpoint = runner.captureStateCheckpoint()
+        #expect(checkpoint.position == prefix.count,
+                "checkpoint at \(checkpoint.position), expected \(prefix.count)")
+
+        let dirtyEnd = try await prefill(runner, branchA, from: prefix.count,
+                                         into: logits)
+        #expect(dirtyEnd == prefix.count + branchA.count)
+
+        try runner.restoreStateCheckpoint(checkpoint)
+
+        let branchEnd = try await prefill(runner, branchB, from: prefix.count,
+                                          into: logits)
+        #expect(branchEnd == prefix.count + branchB.count)
+        runner.drainGPU()
+        let got = read(logits)
+
+        #expect(got == want,
+                "a restored branch diverges from a fresh prefix + branch run")
+    }
+
+    /// The int8 storage is the product path: a quarter of the recurrent
+    /// bytes, with the codec's error the only difference. Restore a coded
+    /// checkpoint and hold the result to two facts — every restored value is
+    /// exactly the independent decode of the checkpoint, and everything that
+    /// is not coded (conv history, PLE) round-trips byte for byte. The branch
+    /// mechanics themselves are gated bit-exactly by the test above.
+    @Test func codedCheckpointRestoresInsideTheCodecBound() async throws {
+        let model = try await Qwen38EngineLoadTests.loadToy38()
+        let vocab = Qwen38EngineLoadTests.Toy38.vocab
+        let runner = try Self.makeRunner(model)
+        let logits = try #require(model.device.makeBuffer(
+            length: vocab * MemoryLayout<Float16>.size,
+            options: .storageModeShared))
+        let prefix = [Int32](3..<9)
+        let result = try await runner.prefillChunked(
+            tokens: prefix[...], startPosition: 0,
+            outputMode: .logits, config: .defaultChunked,
+            into: logits, onProgress: { _ in })
+        #expect(result.newPosition == prefix.count)
+
+        let exact = runner.captureStateCheckpoint()
+        let coded = runner.captureStateCheckpoint(storage: .int8)
+
+        let exactRecurrentBytes = exact.gdnRecurrent.reduce(0) { $0 + $1.byteCount }
+        let codedRecurrentBytes = coded.gdnRecurrent.reduce(0) { $0 + $1.byteCount }
+        #expect(codedRecurrentBytes * 3 < exactRecurrentBytes,
+                "coded recurrent \(codedRecurrentBytes) B vs exact \(exactRecurrentBytes) B — the codec must be about a quarter, not a copy")
+
+        try runner.restoreStateCheckpoint(coded)
+        let restored = runner.captureStateCheckpoint()
+
+        #expect(restored.position == exact.position)
+        #expect(restored.gdnConv == exact.gdnConv,
+                "conv history is not coded; it must round-trip byte for byte")
+        #expect(restored.pleConv == exact.pleConv
+                    && restored.pleConvNext == exact.pleConvNext,
+                "the PLE conv history is not coded; it must round-trip byte for byte")
+
+        #expect(restored.gdnRecurrent.count == exact.gdnRecurrent.count)
+        for (i, triple) in zip(coded.gdnRecurrent,
+                               zip(exact.gdnRecurrent, restored.gdnRecurrent)).enumerated() {
+            let (codedSlice, pair) = triple
+            let (before, after) = pair
+            guard case .int8(let c) = codedSlice,
+                  case .exact(let want) = before,
+                  case .exact(let got) = after else {
+                Issue.record("layer \(i): expected an int8 capture restored into exact captures")
+                continue
+            }
+            var decoded = [Float](repeating: 0, count: c.valueCount)
+            decoded.withUnsafeMutableBytes { StateCodec.decode(c, into: $0.baseAddress!) }
+            let decodedData = decoded.withUnsafeBytes { Data($0) }
+            #expect(want.count == c.valueCount * MemoryLayout<Float>.size,
+                    "layer \(i): the exact capture is not one fp32 value per code")
+            #expect(got == decodedData,
+                    "layer \(i): restore must write exactly the decoded checkpoint")
+        }
+
+        // The QSA timelines take the same codec in the int8 storage (they are
+        // fp16); restore must write exactly their independent decode.
+        let codedQSA = try #require(coded.qsa)
+        let exactQSA = try #require(exact.qsa)
+        let restoredQSA = try #require(restored.qsa)
+        #expect(codedQSA.byteCount < exactQSA.byteCount * 3 / 4,
+                "coded QSA \(codedQSA.byteCount) B vs exact \(exactQSA.byteCount) B")
+        for (i, triple) in zip(codedQSA.rawKeys,
+                               zip(exactQSA.rawKeys, restoredQSA.rawKeys)).enumerated() {
+            let (codedSlice, pair) = triple
+            let (before, after) = pair
+            guard case .int8(let c) = codedSlice,
+                  case .exact(let want) = before,
+                  case .exact(let got) = after else {
+                Issue.record("QSA raw layer \(i): expected an int8 capture restored into exact captures")
+                continue
+            }
+            var decoded = [Float16](repeating: 0, count: c.valueCount)
+            decoded.withUnsafeMutableBytes {
+                StateCodec.decode(c, intoFP16: $0.baseAddress!)
+            }
+            #expect(want.count == c.valueCount * MemoryLayout<Float16>.size,
+                    "QSA raw layer \(i): the exact capture is not one fp16 value per code")
+            #expect(got == decoded.withUnsafeBytes { Data($0) },
+                    "QSA raw layer \(i): restore must write exactly the decoded timeline")
+        }
+    }
+
+    /// A checkpoint split must be invisible to the prefill: the same tokens
+    /// through the checkpointed overload land the same logits bitwise as a
+    /// plain chunked prefill, and the callback sees the requested position
+    /// with a checkpoint parked exactly there.
+    @Test func checkpointedPrefillMatchesAPlainPrefill() async throws {
+        let model = try await Qwen38EngineLoadTests.loadToy38()
+        let vocab = Qwen38EngineLoadTests.Toy38.vocab
+        let tokens = (0..<20).map { Int32(3 + $0) }
+        let cut = 12
+
+        func run(checkpointed: Bool) async throws -> (logits: [Float16], sawCut: Bool) {
+            let runner = try Self.makeRunner(model)
+            let logits = try #require(model.device.makeBuffer(
+                length: vocab * MemoryLayout<Float16>.size,
+                options: .storageModeShared))
+            var sawCut = false
+            let result: PrefillResult
+            if checkpointed {
+                result = try await runner.prefillChunked(
+                    tokens: tokens[...], startPosition: 0,
+                    outputMode: .logits, config: .defaultChunked,
+                    into: logits,
+                    checkpointPositions: [cut], captureStorage: .exact,
+                    onProgress: { _ in },
+                    onCheckpoint: { position, checkpoint in
+                        #expect(position == cut)
+                        #expect(checkpoint.position == cut)
+                        sawCut = true
+                    })
+            } else {
+                result = try await runner.prefillChunked(
+                    tokens: tokens[...], startPosition: 0,
+                    outputMode: .logits, config: .defaultChunked,
+                    into: logits, onProgress: { _ in })
+            }
+            #expect(result.newPosition == tokens.count)
+            runner.drainGPU()
+            let ptr = logits.contents().bindMemory(to: Float16.self, capacity: vocab)
+            return (Array(UnsafeBufferPointer(start: ptr, count: vocab)), sawCut)
+        }
+
+        let plain = try await run(checkpointed: false)
+        let split = try await run(checkpointed: true)
+        #expect(split.sawCut, "the checkpoint callback never fired")
+        #expect(split.logits == plain.logits,
+                "a checkpoint split must not change the final logits")
+    }
+
+    /// A reply point is the positional state plus the logits row that samples
+    /// the next token. Restoring both and replaying the same tokens must
+    /// reproduce the original run's logits bitwise (exact storage) — that is
+    /// what makes mid-reply regeneration possible without re-prefilling.
+    @Test func aReplyPointRestoresStateAndLogitsExactly() async throws {
+        let model = try await Qwen38EngineLoadTests.loadToy38()
+        let vocab = Qwen38EngineLoadTests.Toy38.vocab
+        let runner = try Self.makeRunner(
+            model,
+            configuration: RuntimeConfiguration(forceLogitsHead: true))
+        let logits = try #require(model.device.makeBuffer(
+            length: vocab * MemoryLayout<Float16>.size,
+            options: .storageModeShared))
+        let restored = try #require(model.device.makeBuffer(
+            length: vocab * MemoryLayout<Float16>.size,
+            options: .storageModeShared))
+        func read(_ buffer: MTLBuffer) -> [Float16] {
+            let ptr = buffer.contents().bindMemory(to: Float16.self, capacity: vocab)
+            return Array(UnsafeBufferPointer(start: ptr, count: vocab))
+        }
+
+        // Two steps, then the reply point: state at position 2, logits row
+        // for the token that follows.
+        try await runner.produce(token: 5, position: 0, into: logits)
+        try await runner.produce(token: 6, position: 1, into: logits)
+        let checkpoint = runner.captureStateCheckpoint(storage: .exact)
+        let saved = Data(bytes: logits.contents(), count: logits.length)
+        let savedRow: [Float16] = saved.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: Float16.self)
+            return Array(UnsafeBufferPointer(start: ptr.baseAddress, count: vocab))
+        }
+
+        // Run on: the final row is what a replay from the point must match.
+        try await runner.produce(token: 7, position: 2, into: logits)
+        try await runner.produce(token: 8, position: 3, into: logits)
+        try await runner.produce(token: 9, position: 4, into: logits)
+        let expected = read(logits)
+
+        try runner.restoreReplyPoint(checkpoint, logits: saved, into: restored)
+        #expect(read(restored) == savedRow,
+                "restore must write the saved logits row back")
+        try await runner.produce(token: 7, position: 2, into: restored)
+        try await runner.produce(token: 8, position: 3, into: restored)
+        try await runner.produce(token: 9, position: 4, into: restored)
+        #expect(read(restored) == expected,
+                "replaying the same tokens from a reply point must reproduce the logits")
+    }
+
     // MARK: - Selector-less prefill
 
     /// Regression: chunked prefill must not trap when there is no QSA selector.

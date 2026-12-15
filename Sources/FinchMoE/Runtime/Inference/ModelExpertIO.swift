@@ -136,7 +136,8 @@ extension Model {
         return streamer.adviseExpertCachePlanMisses(plan.cachePlan)
     }
 
-    public func fetchRoutedExperts(plan: RoutedExpertFetchPlan) async throws -> [TensorView] {
+    public func fetchRoutedExperts(plan: RoutedExpertFetchPlan,
+                                   noCache: Bool = false) async throws -> [TensorView] {
         try ensureLayerOpened(plan.layer)
         let streamer = streamersQueue.sync { streamersBox.streamers[plan.layer]! }
         // Hoisted out of the closure: capturing `self` there would capture the
@@ -150,7 +151,8 @@ extension Model {
             DispatchQueue.global(qos: .userInitiated).async {
                 let entered = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 do {
-                    let buffers = try streamer.executeExpertCachePlan(plan.cachePlan)
+                    let buffers = try streamer.executeExpertCachePlan(plan.cachePlan,
+                                                                      noCache: noCache)
                     box.ioDispatchNanos &+= entered &- dispatched
                     box.ioReadNanos &+= streamer.lastReadNanos
                     box.ioTailNanos &+= streamer.lastTailNanos
@@ -175,7 +177,8 @@ extension Model {
 
     public func fetchRoutedExperts(layer: Int,
                                    experts: [Int],
-                                   direct: Bool = false) async throws -> [TensorView] {
+                                   direct: Bool = false,
+                                   noCache: Bool = false) async throws -> [TensorView] {
         try ensureLayerOpened(layer)
         let streamer = streamersQueue.sync { streamersBox.streamers[layer]! }
         let box = streamersBox
@@ -185,8 +188,8 @@ extension Model {
                 let entered = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 do {
                     let buffers = direct
-                        ? try streamer.loadExpertsDirect(experts: experts)
-                        : try streamer.loadExpertsCached(experts: experts)
+                        ? try streamer.loadExpertsDirect(experts: experts, noCache: noCache)
+                        : try streamer.loadExpertsCached(experts: experts, noCache: noCache)
                     box.ioDispatchNanos &+= entered &- dispatched
                     box.ioReadNanos &+= streamer.lastReadNanos
                     box.ioTailNanos &+= streamer.lastTailNanos
@@ -240,6 +243,113 @@ extension Model {
                 biasLength: 0,
                 shape: (UInt32(layer), UInt32(experts[index]), 0, 0),
                 dtype: FinchFormatV1.DType.u32.rawValue)
+        }
+    }
+
+    // MARK: - Cross-layer expert ring (Phase 5)
+
+    /// The process-level override: nil means the model's option decides,
+    /// `FQ_PREFILL_RING=1` forces the ring on (A/B), `=0` forces it off.
+    static let prefillRingOverride: Bool? =
+        ProcessInfo.processInfo.environment["FQ_PREFILL_RING"].map { $0 != "0" }
+
+    /// Whether this model streams experts through the cross-layer ring.
+    public var prefillRingEnabled: Bool {
+        Self.prefillRingOverride ?? prefillRing
+    }
+
+    /// Whether the ring is on and healthy. The tile loops consult this per
+    /// tile, so it takes the streamer queue only to read the disabled flag.
+    /// A cache that can already hold a whole layer table (the 256-slot
+    /// resident mode) makes the ring redundant — and its whole-table reads
+    /// would only add traffic — so the ring stands down there.
+    public var ringIsActive: Bool {
+        guard prefillRingEnabled else { return false }
+        guard case .pread(let slots) = streamingMode,
+              slots < packedExpertsLayout.expertsPerLayer else { return false }
+        return !streamersQueue.sync(execute: { streamersBox.ringDisabled })
+    }
+
+    /// Below this many tokens a prefill keeps the slot path. The ring reads a
+    /// whole layer table per chunk whatever the chunk's size, so a resumed
+    /// 29-token suffix pays ~1.5× the bytes for no overlap to hide.
+    public static let prefillRingMinTokens = 2_048
+
+    /// A segment holds one layer's whole expert file. The cap keeps an
+    /// accidental 3.8-shaped file (1.35 GB) from taking 2.7 GB on a host
+    /// where the A/B was not meant to run; the knob is opt-in.
+    static let ringMaxSegmentBytes = 2 << 30
+
+    /// Start reading `layer`'s whole expert file into its ring segment. No-op
+    /// when the segment already holds that layer (the files are immutable for
+    /// a run), so a repeat call costs nothing.
+    public func beginRingFill(layer L: Int) throws {
+        guard prefillRingEnabled else { return }
+        guard L >= 0, L < packedExpertsLayout.numLayers else { return }
+        if streamersQueue.sync(execute: { streamersBox.ringDisabled }) { return }
+        try ensureLayerOpened(L)
+        let streamer = streamersQueue.sync { streamersBox.streamers[L]! }
+        let length = streamer.ringFillSource.length
+        guard length > 0 else { return }
+        guard length <= Self.ringMaxSegmentBytes else {
+            disableRing()
+            return
+        }
+        let store: RingExpertStore
+        if let existing = streamersQueue.sync(execute: { streamersBox.ring }) {
+            guard existing.segmentBytes == length else {
+                disableRing()
+                return
+            }
+            store = existing
+        } else {
+            let created = try RingExpertStore(device: device,
+                                             segmentBytes: length)
+            streamersQueue.sync { streamersBox.ring = created }
+            store = created
+        }
+        if !store.holdsOrFills(layer: L) {
+            try store.beginFill(layer: L,
+                                fd: streamer.ringFillSource.descriptor,
+                                length: length)
+        }
+    }
+
+    /// Views for `experts` inside `layer`'s ring segment, waiting for the
+    /// fill. Nil when the ring is off or has been disabled; a thrown error is
+    /// the fill's. The views are `(segment buffer, expert file offset)`, the
+    /// same shape `fetchRoutedExperts` returns from its slots.
+    public func ringExpertViews(layer L: Int, experts: [Int]) throws -> [TensorView]? {
+        guard prefillRingEnabled else { return nil }
+        if streamersQueue.sync(execute: { streamersBox.ringDisabled }) { return nil }
+        try beginRingFill(layer: L)
+        guard let store = streamersQueue.sync(execute: { streamersBox.ring }) else {
+            return nil
+        }
+        try store.waitForFill(layer: L)
+        guard let buffer = store.buffer(for: L) else { return nil }
+        return experts.map { E in
+            let entry = packedExpertsLayout.expert(layer: L, expert: E)
+            return TensorView(
+                buffer: buffer,
+                offset: entry.offset,
+                length: entry.size,
+                scaleOffset: 0,
+                scaleLength: 0,
+                biasOffset: 0,
+                biasLength: 0,
+                shape: (UInt32(L), UInt32(E), 0, 0),
+                dtype: FinchFormatV1.DType.u32.rawValue)
+        }
+    }
+
+    /// Drop the ring after a failure; the runner falls back to the normal
+    /// fetch for the rest of the process.
+    public func disableRing() {
+        streamersQueue.sync {
+            streamersBox.ringDisabled = true
+            streamersBox.ring?.invalidate()
+            streamersBox.ring = nil
         }
     }
 }

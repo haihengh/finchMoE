@@ -6,6 +6,9 @@ public enum RuntimeHeadPath: String, Codable, Sendable {
 public enum RuntimePrefillPolicy: String, Codable, Sendable {
     case off
     case chunked
+    /// Per-request: `PrefillPlan.choose` picks the chunk against the probed
+    /// host tier, and balanced spans shape the request. Phase 1.
+    case auto
 }
 
 public enum RuntimePrefillAttentionPath: String, Codable, Sendable {
@@ -24,7 +27,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     /// must hold every routed expert at once (`PreadExpertStreamer` traps
     /// below that), so 3.8 (top-k 10) cannot use the 8-slot setting. The app
     /// filters its picker and clamps its effective options accordingly.
-    public static let allowedExpertCacheSlots = [8, 10, 16, 24, 32]
+    public static let allowedExpertCacheSlots = [8, 10, 16, 24, 32, 64, 128, 256]
     // Prefill cost is dominated by re-reading a layer's routed-expert pool once
     // per chunk (the LFU cache holds singles of experts, not the pool), so the
     // chunk size is the prefill I/O divisor. The ceiling was 128 — the upstream
@@ -32,7 +35,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     // experts make the union saturate far earlier. Prefill scratch is ~154 KiB
     // per chunk token for Qwen 3.6, so 512 costs ~79 MiB and 1024 ~158 MiB
     // against a ~1.1 GiB resident budget.
-    public static let allowedPrefillChunkTokens = [32, 64, 128, 256, 512, 1024]
+    public static let allowedPrefillChunkTokens = [32, 64, 128, 256, 512, 1024, 2048, 4096]
     /// The shipping chunk, and the top of the list above. Measured on the 3.8
     /// 125B at 2,907 tokens: 512 prefills in 141.6 s having read 127.7 GB at
     /// 4.91 GB peak RSS; 1,024 in 111.3 s having read 72.1 GB at 4.84 GB. GPU
@@ -90,19 +93,34 @@ public struct RuntimeConfiguration: Sendable, Equatable {
     /// read, and the runner refuses other models rather than read a timeline
     /// nothing writes (`KVStorageMode` in `KVCacheManager.swift`).
     public let kvStorageMode: KVStorageMode
+    /// The PLE resident row cache's capacity (Phase 4): raw on-disk n-gram
+    /// rows kept in RAM so repeated 3-grams decode without touching the
+    /// drive. 0 disables it; the env knob FQ_PLE_CACHE_ROWS overrides it in
+    /// the engine.
+    public let pleCacheRows: Int
+
+    /// Phase 5's cross-layer expert ring: while a prefill layer computes, the
+    /// next layer's whole expert file streams into one of two shared
+    /// segments. Opt-in (measured −16 % external / −5.5 % internal at 8K);
+    /// costs 2× the layer file in RAM. `FQ_PREFILL_RING` overrides it in the
+    /// engine (1 forces on, 0 forces off).
+    public let prefillRing: Bool
 
     public init(expertCacheSlots: Int = 16,
                 expertCachePolicy: RuntimeExpertCachePolicy = .lfu,
                 directExpertCache: Bool = false,
                 rdadvisePolicy: RDAdvicePolicyMode = .off,
                 prefillEnabled: Bool = true,
+                prefillAuto: Bool = false,
                 prefillChunkTokens: Int = RuntimeConfiguration.defaultPrefillChunkTokens,
                 prefillAttentionPath: RuntimePrefillAttentionPath = .fullTensorOps2DPreferred,
                 forceLogitsHead: Bool = false,
                 qsaIndexerEnabled: Bool = true,
                 prefillTileDepth: Int = 1,
                 prefillTileExperts: Int = 8,
-                kvStorageMode: KVStorageMode = .fp16) {
+                kvStorageMode: KVStorageMode = .fp16,
+                pleCacheRows: Int = 65_536,
+                prefillRing: Bool = false) {
         precondition(Self.allowedExpertCacheSlots.contains(expertCacheSlots),
                      "unsupported expert-cache slot count")
         precondition(Self.allowedPrefillChunkTokens.contains(prefillChunkTokens),
@@ -114,7 +132,7 @@ public struct RuntimeConfiguration: Sendable, Equatable {
         self.expertCachePolicy = expertCachePolicy
         self.directExpertCache = directExpertCache
         self.rdadvisePolicy = rdadvisePolicy
-        self.prefillPolicy = prefillEnabled ? .chunked : .off
+        self.prefillPolicy = prefillAuto ? .auto : (prefillEnabled ? .chunked : .off)
         self.prefillChunkTokens = prefillChunkTokens
         self.prefillAttentionPath = prefillAttentionPath
         self.headPath = forceLogitsHead ? .logits : .fusedRows
@@ -122,6 +140,8 @@ public struct RuntimeConfiguration: Sendable, Equatable {
         self.kvStorageMode = kvStorageMode
         self.prefillTileDepth = prefillTileDepth
         self.prefillTileExperts = prefillTileExperts
+        self.pleCacheRows = max(0, pleCacheRows)
+        self.prefillRing = prefillRing
     }
 
     /// Whether the tile pair fits the expert-cache slot budget the prefill
@@ -142,6 +162,8 @@ public struct RuntimeConfiguration: Sendable, Equatable {
             return .off
         case .chunked:
             return .production(chunkTokens: prefillChunkTokens)
+        case .auto:
+            return .auto(baselineChunkTokens: prefillChunkTokens)
         }
     }
     public var modelExpertCachePolicy: ExpertCachePolicy {

@@ -16,6 +16,7 @@ import Foundation
 public enum AppModelChoice: String, CaseIterable, Identifiable, Sendable {
     case gemma4
     case qwen3_6, qwen3_6_3bit, qwen3_6_3bit_vision
+    case qwen4_4bit_vision, qwen4_3bit_vision
     case qwen3_6_abliterated, qwen3_6_abliterated_vision,
          qwen3_6_abliterated_3bit, qwen3_6_abliterated_3bit_vision
     case qwen3_8, qwen3_8_vision, qwen3_8_3bit, qwen3_8_3bit_vision,
@@ -36,6 +37,8 @@ public enum AppModelChoice: String, CaseIterable, Identifiable, Sendable {
         case .qwen3_6: return .qwen3_6
         case .qwen3_6_3bit: return .qwen3_6_3bit
         case .qwen3_6_3bit_vision: return .qwen3_6_3bit_vision
+        case .qwen4_4bit_vision: return .qwen4_4bit_vision
+        case .qwen4_3bit_vision: return .qwen4_3bit_vision
         case .qwen3_6_abliterated: return .qwen3_6_abliterated
         case .qwen3_6_abliterated_vision: return .qwen3_6_abliterated_vision
         case .qwen3_6_abliterated_3bit: return .qwen3_6_abliterated_3bit
@@ -64,6 +67,8 @@ public enum AppModelChoice: String, CaseIterable, Identifiable, Sendable {
         case .qwen3_6: return "Qwen3.6-35B-A3B-4bit.finch"
         case .qwen3_6_3bit: return "Qwen3.6-35B-A3B-3bit.finch"
         case .qwen3_6_3bit_vision: return "Qwen3.6-35B-A3B-3bit-vision.finch"
+        case .qwen4_4bit_vision: return "Qwen4-35B-A3B-4bit-vision.finch"
+        case .qwen4_3bit_vision: return "Qwen4-35B-A3B-3bit-vision.finch"
         case .qwen3_6_abliterated: return "Qwen3.6-35B-A3B-abliterated-4bit.finch"
         case .qwen3_6_abliterated_vision:
             return "Qwen3.6-35B-A3B-abliterated-4bit-vision.finch"

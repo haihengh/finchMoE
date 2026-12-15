@@ -19,7 +19,8 @@ import Testing
         let spans = PrefillChunkPlanner.spans(
             tokenCount: 130,
             startPosition: 7,
-            config: .production(chunkTokens: 64))
+            config: .production(chunkTokens: 64),
+            tier: .internalWarm)
         #expect(spans.map(\.tokenCount) == [64, 64, 2])
         #expect(spans.map(\.startPosition) == [7, 71, 135])
     }

@@ -280,7 +280,7 @@ public enum ManifestReader {
         }
         // Qwen3.8-Flash-Next fields (hyper-connection / QSA indexer / PLE
         // n-gram): required when (and only when) the family is qwen3_8.
-        if e.modelFamily == ArchConfig.qwen3_8Family {
+        if e.isQwen3_8 {
             try check("hyperConnectionCount",  a.hyperConnectionCount ?? 0,  e.hyperConnectionCount)
             try check("hyperConnectionLowrank", a.hyperConnectionLowrank ?? 0, e.hyperConnectionLowrank)
             try check("indexerNumHeads",       a.indexerNumHeads ?? 0,       e.indexerNumHeads)

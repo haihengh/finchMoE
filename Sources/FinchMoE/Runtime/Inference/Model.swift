@@ -34,6 +34,9 @@ public struct Model {
     /// Decode reads every routed expert on every step and does not retain
     /// expert contents between steps. Prefill keeps the cached planner.
     public let directExpertCache: Bool
+    /// Phase 5's cross-layer expert ring (see `RuntimeConfiguration`). The
+    /// engine's `FQ_PREFILL_RING` environment knob overrides it.
+    public let prefillRing: Bool
     /// The policy the loader *resolved to*. Under
     /// `ModelIntegrityPreference.automatic` this is the answer, not the request;
     /// see `integrityOutcome` for which it was.
@@ -73,6 +76,11 @@ public struct Model {
     final class StreamersBox: @unchecked Sendable {
         var streamers: [PreadExpertStreamer?]
         var layerVerified: [Bool]
+        /// Phase 5's cross-layer ring: shared by every layer, two segments.
+        /// Created on the first fill; guarded by `streamersQueue`.
+        var ring: RingExpertStore?
+        /// Set after a ring failure; the runner falls back for the process.
+        var ringDisabled = false
         /// Where the `io` wall clock goes, accumulated here rather than on the
         /// runner because two of the three spans are only visible inside the
         /// fetch. Written from the single `DispatchQueue.global` worker that
@@ -134,6 +142,7 @@ public struct Model {
          streamingMode: ExpertStreamingMode,
          expertCachePolicy: ExpertCachePolicy,
          directExpertCache: Bool,
+         prefillRing: Bool,
          integrityPolicy: ModelIntegrityPolicy,
          integrityOutcome: ModelIntegrityOutcome,
          residentBuffer: ResidentBuffer,
@@ -147,6 +156,7 @@ public struct Model {
         self.streamingMode = streamingMode
         self.expertCachePolicy = expertCachePolicy
         self.directExpertCache = directExpertCache
+        self.prefillRing = prefillRing
         self.integrityPolicy = integrityPolicy
         self.integrityOutcome = integrityOutcome
         self.residentBuffer = residentBuffer
@@ -178,7 +188,8 @@ public struct Model {
     /// is the kernel's job). Qwen 3.6/3.8 have an untied root `lm_head.weight`.
     public var lmHead: TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try! resident(name: "lm_head.weight")
         default: return embedding
         }
@@ -211,7 +222,8 @@ public struct Model {
     /// prefix.
     public func router(layer L: Int) throws -> TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try resident(name: "\(layerPrefix).\(L).mlp.gate.weight")
         default:
             return try resident(name: "language_model.model.layers.\(L).router.proj.weight")
@@ -222,7 +234,8 @@ public struct Model {
     /// `.mlp.shared_expert.{gate,up,down}_proj.weight` names.
     public func sharedExpertGate(layer L: Int) throws -> TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try resident(name: "\(layerPrefix).\(L).mlp.shared_expert.gate_proj.weight")
         default:
             return try resident(name: "language_model.model.layers.\(L).mlp.gate_proj.weight")
@@ -230,7 +243,8 @@ public struct Model {
     }
     public func sharedExpertUp(layer L: Int) throws -> TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try resident(name: "\(layerPrefix).\(L).mlp.shared_expert.up_proj.weight")
         default:
             return try resident(name: "language_model.model.layers.\(L).mlp.up_proj.weight")
@@ -238,7 +252,8 @@ public struct Model {
     }
     public func sharedExpertDown(layer L: Int) throws -> TensorView {
         switch config.modelFamily {
-        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_6Family, ArchConfig.qwen3_8Family,
+             ArchConfig.qwen4Family:
             return try resident(name: "\(layerPrefix).\(L).mlp.shared_expert.down_proj.weight")
         default:
             return try resident(name: "language_model.model.layers.\(L).mlp.down_proj.weight")
@@ -750,6 +765,7 @@ extension Model {
                             streamingMode: ExpertStreamingMode = .pread(slotCount: 16),
                             expertCachePolicy: ExpertCachePolicy = PreadExpertStreamer.cachePolicyDefault,
                             directExpertCache: Bool = false,
+                            prefillRing: Bool = false,
                             integrityPolicy: ModelIntegrityPreference = .automatic,
                             loadStats: UnsafeMutablePointer<ModelLoadStats>? = nil) throws -> Model {
         var stats = ModelLoadStats()
@@ -869,6 +885,7 @@ extension Model {
             streamingMode: streamingMode,
             expertCachePolicy: expertCachePolicy,
             directExpertCache: directExpertCache,
+            prefillRing: prefillRing,
             integrityPolicy: effectivePolicy,
             integrityOutcome: resolution.outcome,
             residentBuffer: residentBuffer,
@@ -1153,7 +1170,7 @@ extension Model {
                                      requireAffine: requireAffine,
                                      requireRaw: requireRaw,
                                      checkedIntMultiply: checkedIntMultiply)
-        case ArchConfig.qwen3_8Family:
+        case ArchConfig.qwen3_8Family, ArchConfig.qwen4Family:
             try validateQwen38Layers(config: config, quant: quant,
                                      requireBF16: requireBF16,
                                      requireAffine: requireAffine,

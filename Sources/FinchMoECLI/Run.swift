@@ -87,9 +87,14 @@ public func run(args: Args,
         // alone, so forcing the head still yields the same argmax token — it
         // is just reached through the logits path instead of the fused one.
         let prefillLogitsDumpPath = environment["FQ_DUMP_PREFILL_LOGITS"]
+        // Reply-page capture (Phase 7's mid-reply regenerate): one state
+        // checkpoint plus the saved logits row every N decoded tokens. Off by
+        // default; the env value is the measurement knob for its decode cost.
+        let replyPointInterval = Int(environment["FQ_REPLY_PAGE_TOKENS"] ?? "") ?? 0
         let runtime = RuntimeConfiguration(
             expertCacheSlots: args.expertCacheSlots ?? RuntimeConfiguration.production.expertCacheSlots,
             directExpertCache: args.directExpertCache,
+            prefillAuto: args.prefillAuto,
             prefillChunkTokens: args.prefillChunkTokens,
             forceLogitsHead: !config.isPureGreedy || prefillLogitsDumpPath != nil,
             prefillTileDepth: args.prefillTileDepth,
@@ -159,6 +164,8 @@ public func run(args: Args,
         // path runs the decode forward once per prompt token, so on that path
         // (and only that one) the totals would carry the prompt's work too.
         var countersAtDecodeStart: RunnerCounterValues?
+        var replyPageCount = 0
+        var replyPageBytes = 0
         let stats = try await runRawCompletion(
             producer: runner,
             tokenizer: tokenizer,
@@ -167,7 +174,13 @@ public func run(args: Args,
             context: context,
             scratch: scratch,
             prefillConfig: runtime.prefillConfig,
-            prefillLogitsDumpPath: prefillLogitsDumpPath) { progress in
+            prefillLogitsDumpPath: prefillLogitsDumpPath,
+            replyPointInterval: replyPointInterval,
+            replyPointStorage: .int8,
+            onReplyPoint: { _, _, checkpoint, logits in
+                replyPageCount += 1
+                replyPageBytes += checkpoint.byteCount + logits.count
+            }) { progress in
                 switch progress {
                 case .prefill(let done, let total):
                     if done == total { countersAtDecodeStart = RunnerCounterValues(runner) }
@@ -203,6 +216,14 @@ public func run(args: Args,
                 : ""
             let footer = "\n[stop=\(String(describing: stats.reason)) prefill=\(stats.prefillTokens)tok new=\(stats.newTokens)tok decode=\(String(format: "%.2f", stats.decodeSeconds))s tok/s=\(String(format: "%.3f", tokensPerSecond))\(prefillText)]\n"
             stderr.write(Data(footer.utf8))
+            if replyPointInterval > 0 {
+                let pageText = replyPageCount > 0
+                    ? " bytes=\(replyPageBytes) avg=\(replyPageBytes / max(replyPageCount, 1))"
+                    : ""
+                stderr.write(Data(
+                    "\n[reply_pages interval=\(replyPointInterval) count=\(replyPageCount)\(pageText)]\n"
+                        .utf8))
+            }
         }
         if args.counters {
             // A separate line, on its own gate: the footer above is greppable
@@ -241,13 +262,27 @@ public func run(args: Args,
             let perChunkMB = chunks > 0
                 ? Double(bytes) / Double(chunks) / 1_048_576.0
                 : 0
+            // The Qwen4 stage buckets are zero unless FQ_QWEN4_BUCKETS=1 (they
+            // cost extra command buffers), and `ple_gather_wall` covers the
+            // synchronous host-side hash/gather the prefill loop now counts
+            // into the same totals the decode path uses.
             let line = String(
-                format: "prefill_counters chunks=%llu tiles=%llu expert_misses=%llu bytes=%.2fGB MB_per_chunk=%.1f",
+                format: "prefill_counters chunks=%llu tiles=%llu expert_misses=%llu bytes=%.2fGB MB_per_chunk=%.1f ple_gather_wall_s=%.2f ple_gathers=%llu ple_bytes=%.2fMB qwen4_buckets ple_kv_gpu_ms=%.1f ple_gate_gpu_ms=%.1f ple_conv_gpu_ms=%.1f hc_mix_gpu_ms=%.1f qsa_indexer_gpu_ms=%.1f qsa_attn_gpu_ms=%.1f other_gpu_ms=%.1f",
                 chunks,
                 runner.totalPrefillTiles,
                 runner.totalPrefillExpertMisses,
                 Double(bytes) / 1_073_741_824.0,
-                perChunkMB)
+                perChunkMB,
+                Double(runner.totalPleGatherNanos) / 1e9,
+                runner.totalPleGathers,
+                Double(runner.totalPleRowBytes) / 1_048_576.0,
+                Double(runner.totalGpuPleKeyValueNanos) / 1e6,
+                Double(runner.totalGpuPleGateNanos) / 1e6,
+                Double(runner.totalGpuPleConvNanos) / 1e6,
+                Double(runner.totalGpuHcMixNanos) / 1e6,
+                Double(runner.totalGpuQsaIndexerNanos) / 1e6,
+                Double(runner.totalGpuQsaAttentionNanos) / 1e6,
+                Double(runner.totalGpuQwen4OtherNanos) / 1e6)
             stderr.write(Data((line + "\n").utf8))
         }
         // The engine's own pread sequence, for the offline replay. Written on

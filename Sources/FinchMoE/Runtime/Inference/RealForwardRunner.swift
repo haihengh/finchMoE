@@ -130,6 +130,28 @@ internal enum PrefillProjectionDispatchPolicy {
     }
 }
 
+/// Prefill-stage buckets for the Qwen4 tuning work (`FQ_QWEN4_BUCKETS=1`):
+/// the PLE n-gram block's projections/gate/conv, the per-layer
+/// hyper-connection mix, and the QSA indexer versus the sparse attention on
+/// the full layers — the fixed per-token costs Phase 4 of the prefill plan
+/// targets. Recorded the same way as the GDN sub-stage split: each stage is
+/// committed as its own command buffer, and the buffers are timed after the
+/// layer's existing wait, so the sync pattern (and the overlap) is unchanged.
+///
+/// `other` closes the regions *between* the named buckets (the GDN body, the
+/// attention projections and epilogue, the row-hash passes), so every encode
+/// lands in a bucket, `other`, the layer's cb1, or the routed tail — no
+/// committed buffer goes untimed.
+private enum PrefillQwen4Bucket: Int {
+    case pleKeyValue
+    case pleGate
+    case pleConv
+    case hcMix
+    case qsaIndexer
+    case qsaAttention
+    case other
+}
+
 public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporting, ContinuableLogitProducer, @unchecked Sendable {
     private struct LayerSharedExpertProjections {
         let gate: SharedExpertInt8Proj
@@ -318,6 +340,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// `FQ_GDN_SPLIT=1`: commit the GDN sub-stages as separate command buffers
     /// so each reports its own GPU time. See `totalGpuGdnProjNanos`.
     private var gdnSubStageSplit = false
+    /// `FQ_QWEN4_BUCKETS=1`: commit the Qwen4 prefill stages (PLE key/value,
+    /// gate, conv; the hyper-connection mix; the QSA indexer and the sparse
+    /// attention) as separate command buffers so each reports its own GPU
+    /// time. The same boundary mechanism as `FQ_GDN_SPLIT`; exclusive with it,
+    /// because two splitters would claim each other's stage buffers.
+    private var qwen4BucketSplit = false
     /// Batch the int8 projections the GDN layers spend their time in, instead
     /// of re-walking the weight matrix once per token. On by default;
     /// `FQ_INT8_GEMM=0` restores the per-token GEMV. See `PrefillInt8Gemm`.
@@ -475,7 +503,55 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 lay.pooledBlocks)
     }
     private var prefillChunkState = PrefillChunkCommitState()
-    private var prefillScratch: PrefillChunkScratchBuffers?
+    /// Prefill scratch, kept across requests in a small free list keyed on
+    /// the layout (see `ensurePrefillScratch(layout:)`). Two layouts at most,
+    /// so an Auto-shaped request sequence cannot pin scratch per chunk size.
+    private static let prefillScratchPoolCap = 2
+    private var prefillScratchPool: [(layout: PrefillChunkScratchLayout,
+                                      buffers: PrefillChunkScratchBuffers)] = []
+
+    /// Prefill bypasses the page cache for its expert reads by default: the
+    /// stream has no reuse inside a run and its churn evicts decode's working
+    /// set (see `PreadExpertStreamer.executeExpertCachePlan`). `FQ_PREFILL_NOCACHE=0`
+    /// restores the cached prefill as the A/B control — it also lets the
+    /// prefill warm the pages decode's first steps read.
+    static let prefillNoCache =
+        ProcessInfo.processInfo.environment["FQ_PREFILL_NOCACHE"] != "0"
+
+    /// Below this many tokens a prefill keeps the page cache. A resumed
+    /// follow-up suffix re-reads experts the previous turn just cached, so
+    /// bypassing there costs: at a 256-token floor a 21-token follow-up went
+    /// 0.47 → 1.65 s because turn 1 had bypassed. Two default chunks (2,048)
+    /// keeps the first turn of a short conversation warm and still bypasses
+    /// every long prompt (`FQ_PREFILL_NOCACHE_MIN` overrides).
+    static let prefillNoCacheMinTokens =
+        ProcessInfo.processInfo.environment["FQ_PREFILL_NOCACHE_MIN"]
+            .flatMap(Int.init) ?? 2_048
+
+    /// The per-request decision, set for the duration of `prefillChunked`.
+    private var prefillNoCacheActive = false
+
+    /// The cross-layer ring's per-request decision: on for a long prefill
+    /// (the whole call, not the chunk — the Auto planner's chunks are smaller
+    /// than the ring's floor). Set in `prefillChunked`; decode never uses it.
+    private var prefillRingActive = false
+
+    /// The host tier the request planner prices against, probed from the
+    /// process rather than configured: the volume the install lives on and
+    /// whether the expert streamer bypasses the page cache
+    /// (`FINCHMOE_IO_NOCACHE=1`). The Phase 0 matrix measured all four
+    /// combinations; a later pass can split warm/cold from the live
+    /// read-latency histogram instead of the env flag.
+    private var currentPrefillTier: PrefillPlanTier {
+        let external = model.directoryURL.path.hasPrefix("/Volumes/")
+        let cold = ProcessInfo.processInfo.environment["FINCHMOE_IO_NOCACHE"] == "1"
+        switch (external, cold) {
+        case (false, false): return .internalWarm
+        case (false, true): return .internalCold
+        case (true, false): return .externalWarm
+        case (true, true): return .externalCold
+        }
+    }
 
     private static let rdadviseBoundedMissCap = 12
     private static let rdadviseBoundedMaxCallNanos: UInt64 = 250_000
@@ -876,6 +952,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             // 64k. It is opt-in, and the dump reports the cost at startup.
             self.gdnSubStageSplit = ProcessInfo.processInfo
                 .environment["FQ_GDN_SPLIT"] == "1"
+            self.qwen4BucketSplit = ProcessInfo.processInfo
+                .environment["FQ_QWEN4_BUCKETS"] == "1"
+                && !self.gdnSubStageSplit
             // On by default: the batched kernel replaces one GEMV dispatch per
             // token with a tiled one that reuses the weight tile across the
             // token dimension, worth 82.6 s -> 22.3 s of projection work on a
@@ -941,7 +1020,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                       multipliers: c.multipliers,
                                       headOffsets: c.headOffsets,
                                       headVocabSizes: c.headVocabSizes,
-                                      quantizationSimulation: pleQuantSimulation) {
+                                      quantizationSimulation: pleQuantSimulation,
+                                      rowCacheRows: runtimeConfiguration.pleCacheRows) {
                 self.pleHost = host
                 self.ple = try PLE(context: ctx)
                 let hcDim = cfg.hyperConnectionDim
@@ -1061,12 +1141,165 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         resetTransientState()
     }
 
+    /// Restore a mid-reply restart point: the positional state plus the logits
+    /// row that generated the next token. Used by `runRawCompletion`'s
+    /// reply-point start. The caller samples from `logitsBuffer` next and
+    /// replays no prefill.
+    public func restoreReplyPoint(_ checkpoint: StateCheckpoint,
+                                  logits: Data,
+                                  into logitsBuffer: MTLBuffer) throws {
+        guard logits.count == logitsBuffer.length else {
+            throw PrefillError.prefillCursorMismatch(
+                "reply-point logits are \(logits.count) B; the buffer holds \(logitsBuffer.length) B")
+        }
+        try restoreStateCheckpoint(checkpoint)
+        logits.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                memcpy(logitsBuffer.contents(), base, raw.count)
+            }
+        }
+    }
+
     private func resetTransientState() {
         prefillChunkState.reset()
         rdadviseSkipUntilPosition = -1
         rdadviseAdaptiveState.reset()
         rdadviseAdaptivePosition = -1
         rdadviseAdaptivePositionBytes = 0
+    }
+
+    /// A state-only checkpoint at a token boundary (Phase 7): everything a
+    /// branch needs to resume at `position` except the KV, which is positional
+    /// and stays in place. `restoreStateCheckpoint` rewinds the cursor.
+    ///
+    /// Text only: the mRoPE positions and vision mask are per-request, not
+    /// positional state, so a multimodal run cannot use a checkpoint.
+    /// How a checkpoint stores the recurrent state, the one piece big enough
+    /// to matter (108 MB fp32 on Qwen 3.8).
+    public enum StateCheckpointStorage: Sendable {
+        /// Copy the running state byte for byte: restore is bit-exact.
+        case exact
+        /// Code each layer through `StateCodec` (~26% of the fp32 bytes);
+        /// restore carries the codec's error, bounded by half a scale of
+        /// each 32-value block.
+        case int8
+    }
+
+    public struct StateCheckpoint: Sendable {
+        public let position: Int
+        let decodePositionOffset: Int
+        let gdnRecurrent: [RecurrentStateSlice]
+        let gdnConv: [Data]
+        let pleConv: Data
+        let pleConvNext: Data
+        let pleTail: [(position: Int, token: Int32)]
+        let qsa: QSAIndexerState.Checkpoint?
+
+        /// The bytes the checkpoint holds; the recurrent state dominates.
+        public var byteCount: Int {
+            gdnRecurrent.reduce(0) { $0 + $1.byteCount }
+                + gdnConv.reduce(0) { $0 + $1.count }
+                + pleConv.count + pleConvNext.count
+                + (qsa?.byteCount ?? 0)
+        }
+    }
+
+    /// Capture the recurrent state at the current cursor. The GPU is drained
+    /// first: a chunked prefill returns with its last chunk in flight.
+    public func captureStateCheckpoint(
+        storage: StateCheckpointStorage = .exact
+    ) -> StateCheckpoint {
+        drainGPU()
+        let position = kv?.position ?? 0
+        return StateCheckpoint(
+            position: position,
+            decodePositionOffset: decodePositionOffset,
+            gdnRecurrent: gdnRecurrentState.map { buffer in
+                switch storage {
+                case .exact:
+                    return .exact(Data(bytes: buffer.contents(), count: buffer.length))
+                case .int8:
+                    let values = buffer.length / MemoryLayout<Float>.size
+                    if let coded = StateCodec.encode(fp32: buffer.contents(),
+                                                     valueCount: values) {
+                        return .int8(coded)
+                    }
+                    // A layer whose values are not whole codec blocks keeps
+                    // its exact bytes rather than being padded.
+                    return .exact(Data(bytes: buffer.contents(), count: buffer.length))
+                }
+            },
+            gdnConv: gdnConvState.map {
+                Data(bytes: $0.contents(), count: $0.length)
+            },
+            pleConv: Data(bytes: pleConvState.contents(), count: pleConvState.length),
+            pleConvNext: Data(bytes: pleConvStateNext.contents(),
+                              count: pleConvStateNext.length),
+            pleTail: pleHost?.checkpointTail() ?? [],
+            qsa: qsaState?.checkpoint(position: position,
+                                      coded: storage == .int8))
+    }
+
+    /// Restore a checkpoint: the KV cursor moves back, the recurrent buffers
+    /// are copied in, and the PLE window and QSA timeline/counters follow.
+    /// The KV rows past `position` are stale until the branch's prefill
+    /// overwrites them; attention reads only `[0, position)`.
+    public func restoreStateCheckpoint(_ checkpoint: StateCheckpoint) throws {
+        // The state buffers are shared, and the branch that dirtied them may
+        // have left its last chunk in flight; the host copies below must not
+        // race it.
+        drainGPU()
+        guard let kv else {
+            throw PrefillError.prefillCursorMismatch(
+                "checkpoint restore requires an initialized KV cache")
+        }
+        guard checkpoint.position <= kv.position else {
+            throw PrefillError.prefillCursorMismatch(
+                "checkpoint at \(checkpoint.position) is past the KV cursor \(kv.position)")
+        }
+        guard checkpoint.gdnRecurrent.count == gdnRecurrentState.count,
+              checkpoint.gdnConv.count == gdnConvState.count,
+              (checkpoint.qsa == nil) == (qsaState == nil) else {
+            throw PrefillError.prefillCursorMismatch(
+                "checkpoint shape does not match this runner")
+        }
+        func copy(_ data: Data, into buffer: MTLBuffer) throws {
+            guard data.count == buffer.length else {
+                throw PrefillError.prefillCursorMismatch(
+                    "checkpoint slice \(data.count) B does not fit a \(buffer.length) B buffer")
+            }
+            guard data.count > 0 else { return }
+            data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(buffer.contents(), base, raw.count)
+                }
+            }
+        }
+        for (slice, buffer) in zip(checkpoint.gdnRecurrent, gdnRecurrentState) {
+            switch slice {
+            case .exact(let data):
+                try copy(data, into: buffer)
+            case .int8(let coded):
+                guard coded.valueCount * MemoryLayout<Float>.size == buffer.length else {
+                    throw PrefillError.prefillCursorMismatch(
+                        "coded checkpoint holds \(coded.valueCount) values; "
+                            + "the buffer holds \(buffer.length / MemoryLayout<Float>.size)")
+                }
+                StateCodec.decode(coded, into: buffer.contents())
+            }
+        }
+        for (data, buffer) in zip(checkpoint.gdnConv, gdnConvState) {
+            try copy(data, into: buffer)
+        }
+        try copy(checkpoint.pleConv, into: pleConvState)
+        try copy(checkpoint.pleConvNext, into: pleConvStateNext)
+        if let qsa = checkpoint.qsa, let qsaState {
+            qsaState.restore(qsa, position: checkpoint.position)
+        }
+        pleHost?.restoreTail(checkpoint.pleTail)
+        kv.rewind(to: checkpoint.position)
+        decodePositionOffset = checkpoint.decodePositionOffset
+        resetTransientState()
     }
 
     public private(set) var totalIoNanos: UInt64 = 0
@@ -1321,6 +1554,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// gives: it is a GEMM but it runs last, so it cannot share stage 1.
     public private(set) var totalGpuGdnOutProjNanos: UInt64 = 0
 
+    // The Qwen4 prefill-stage buckets (`FQ_QWEN4_BUCKETS=1`). Prefill-only GPU
+    // wall time, and — like the GDN sub-stage split beside them — zero unless
+    // the split is on, in which case `totalGpuCb1Nanos` collapses to the
+    // layer's post-bucket remainder: read the buckets against the *unsplit*
+    // totals.
+    public private(set) var totalGpuPleKeyValueNanos: UInt64 = 0
+    public private(set) var totalGpuPleGateNanos: UInt64 = 0
+    public private(set) var totalGpuPleConvNanos: UInt64 = 0
+    public private(set) var totalGpuHcMixNanos: UInt64 = 0
+    public private(set) var totalGpuQsaIndexerNanos: UInt64 = 0
+    public private(set) var totalGpuQsaAttentionNanos: UInt64 = 0
+    /// The regions between the named buckets: the GDN body, the attention
+    /// projections/epilogue, and the row-hash passes. With this the buckets,
+    /// `totalGpuCb1Nanos`, and `totalGpuRoutedNanos` tile the whole prefill
+    /// GPU time under the split.
+    public private(set) var totalGpuQwen4OtherNanos: UInt64 = 0
+
     // The PLE n-gram gather, which is Qwen-3.8-only and appears in no other
     // counter: it runs before the layer loop, once per head, and reads rows
     // straight off disk from a table far too large to cache. Wall clock, not
@@ -1421,6 +1671,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         }
         commitCountingPrefill(cb)
         if let stage { pending.append((stage: stage, cb: cb)) }
+        return next
+    }
+
+    /// Close the current Qwen4 bucket stage and open the next one — the same
+    /// commit-and-reopen as `splitGdnSubStage`, at the `FQ_QWEN4_BUCKETS`
+    /// boundaries. Nothing waits; the layer's single existing wait completes
+    /// the extra buffers, and the boundaries are what a GPU timestamp reports.
+    private func splitQwen4Bucket(
+        _ cb: MTLCommandBuffer,
+        closing bucket: PrefillQwen4Bucket?,
+        into pending: inout [(bucket: PrefillQwen4Bucket, cb: MTLCommandBuffer)]
+    ) -> MTLCommandBuffer {
+        guard qwen4BucketSplit, let next = ctx.queue.makeCommandBuffer() else {
+            return cb
+        }
+        commitCountingPrefill(cb)
+        if let bucket { pending.append((bucket: bucket, cb: cb)) }
         return next
     }
 
@@ -1527,6 +1794,56 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                  multimodal: nil)
     }
 
+    /// Chunked prefill that splits at `checkpointPositions` and captures a
+    /// state checkpoint after each split (Phase 7's ladder). Splitting is
+    /// invisible to the result — the chunk path cannot see where its spans
+    /// fall — and each capture drains the GPU, so a long prefill pays one
+    /// drain per requested point.
+    public func prefillChunked(tokens: ArraySlice<Int32>,
+                               startPosition: Int,
+                               outputMode: PrefillOutputMode,
+                               config: PrefillRuntimeConfig,
+                               into logits: MTLBuffer,
+                               checkpointPositions: [Int],
+                               captureStorage: StateCheckpointStorage = .int8,
+                               onProgress: (Int) -> Void,
+                               onCheckpoint: (Int, StateCheckpoint) -> Void)
+        async throws -> PrefillResult {
+        let end = startPosition + tokens.count
+        let cuts = Array(Set(checkpointPositions))
+            .filter { $0 > startPosition && $0 < end }
+            .sorted()
+        guard !cuts.isEmpty else {
+            return try await prefillChunked(tokens: tokens,
+                                            startPosition: startPosition,
+                                            outputMode: outputMode,
+                                            config: config,
+                                            into: logits,
+                                            onProgress: onProgress)
+        }
+        var result = PrefillResult(newPosition: startPosition, seed: .logitsWritten)
+        var remaining = tokens
+        var cursor = startPosition
+        for cut in cuts + [end] {
+            let take = cut - cursor
+            result = try await prefillChunked(
+                tokens: remaining.prefix(take),
+                startPosition: cursor,
+                outputMode: outputMode,
+                config: config,
+                into: logits,
+                onProgress: { done in
+                    onProgress(cursor - startPosition + done)
+                })
+            remaining = remaining.dropFirst(take)
+            cursor = cut
+            if cut < end {
+                onCheckpoint(cut, captureStateCheckpoint(storage: captureStorage))
+            }
+        }
+        return result
+    }
+
     public func prefillChunked(tokens: ArraySlice<Int32>,
                                startPosition: Int,
                                outputMode: PrefillOutputMode,
@@ -1555,6 +1872,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         guard !tokens.isEmpty else {
             return PrefillResult(newPosition: startPosition, seed: .logitsWritten)
         }
+        // Long prefills stream with no reuse and bypass the page cache; short
+        // ones (a resumed suffix) keep it, because the previous turn's reads
+        // are still cached and are exactly what this suffix re-reads.
+        let bypassPageCache = Self.prefillNoCache
+            && tokens.count >= Self.prefillNoCacheMinTokens
+        let previousNoCache = prefillNoCacheActive
+        prefillNoCacheActive = bypassPageCache
+        defer { prefillNoCacheActive = previousNoCache }
+        let previousRing = prefillRingActive
+        prefillRingActive = model.prefillRingEnabled
+            && tokens.count >= Model.prefillRingMinTokens
+        defer { prefillRingActive = previousRing }
         if let multimodal {
             try validateMultimodal(multimodal, tokenCount: tokens.count)
             guard startPosition == 0 else {
@@ -1584,11 +1913,33 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         }
         decodePositionOffset = 0
 
-        let scratch = try ensurePrefillScratch(config: config)
         let spans = PrefillChunkPlanner.spans(tokenCount: tokens.count,
                                               startPosition: startPosition,
-                                              config: config)
+                                              config: config,
+                                              tier: currentPrefillTier)
+        if config.chunkChoice == .auto, let first = spans.first {
+            // The plan line a reader can grep: what Auto chose and why it
+            // could. `chunk` is the size every non-tail span uses; the tail
+            // is at least 40 % of it, so the number is the request's shape.
+            let line = "prefill_plan: auto chunk=\(first.tokenCount)"
+                + " spans=\(spans.count) tier=\(currentPrefillTier.name)"
+                + " baseline=\(config.chunkTokens)\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        // Per-request scratch at the request's actual chunk, not the
+        // configured maximum: the layout is sized on the largest span the
+        // request will run, which under balanced spans is the first.
+        let actualChunk = spans.first?.tokenCount ?? config.chunkTokens
+        let scratch = try ensurePrefillScratch(
+            layout: PrefillChunkScratchLayout(config: cfg,
+                                              chunkTokens: max(actualChunk, 1),
+                                              maxContext: maxContext))
         for (spanIndex, span) in spans.enumerated() {
+            // Stop must reach a long prefill: without this check the whole
+            // request runs to the end and cancellation is only noticed by the
+            // decode loop. The last completed chunk is a valid prefix — its
+            // state is what a checkpointed retry resumes from.
+            try Task.checkCancellation()
             let lower = tokens.index(tokens.startIndex, offsetBy: span.tokenOffset)
             let upper = tokens.index(lower, offsetBy: span.tokenCount)
             let chunkPositions: ArraySlice<MRoPEPosition>? = multimodal.map {
@@ -1673,15 +2024,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     }
 
     @discardableResult
-    private func ensurePrefillScratch(config: PrefillRuntimeConfig) throws -> PrefillChunkScratchBuffers {
-        let layout = PrefillChunkScratchLayout(config: cfg,
-                                               runtime: config,
-                                               maxContext: maxContext)
-        if let scratch = prefillScratch, scratch.layout == layout {
-            return scratch
+    private func ensurePrefillScratch(layout: PrefillChunkScratchLayout) throws -> PrefillChunkScratchBuffers {
+        // A small free list keyed on the layout: a run re-requesting its own
+        // shape reuses the allocation, a shape change evicts the oldest. At
+        // most two layouts stay alive, so a sequence of Auto-sized requests
+        // cannot pin one scratch per chunk size.
+        if let index = prefillScratchPool.firstIndex(where: { $0.layout == layout }) {
+            return prefillScratchPool[index].buffers
         }
         let scratch = try PrefillChunkScratchBuffers.allocate(device: ctx.device, layout: layout)
-        prefillScratch = scratch
+        prefillScratchPool.append((layout: layout, buffers: scratch))
+        if prefillScratchPool.count > Self.prefillScratchPoolCap {
+            prefillScratchPool.removeFirst()
+        }
         return scratch
     }
 
@@ -1798,9 +2153,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             for row in 0..<t {
                 let position = startPosition + row
                 pleHost.record(position: position, token: tokens[tokens.startIndex + row])
+                // Counted exactly as the decode site counts: wall clock over
+                // the synchronous host read (the hash is inside `record`/
+                // `gather`), one open per head, and a byte delta so prefill and
+                // decode accumulate into the same totals without double counts.
+                let tPle = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let pleBytesBefore = pleHost.totalRowBytesRead
                 let gathered = try pleHost.gather(atPosition: position) { part in
-                    try model.openPLEPart(part)
+                    totalPlePartOpens &+= 1
+                    return try model.openPLEPart(part)
                 }
+                totalPleRowBytes &+= pleHost.totalRowBytesRead &- pleBytesBefore
+                totalPleGatherNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- tPle
+                totalPleGathers &+= 1
                 // The gather is one token's n-gram row set; it can only ever be
                 // this wide, but a short read would be silent garbage.
                 precondition(gathered.count >= width,
@@ -2237,7 +2602,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                             tileIndex: tileIndex,
                             routes: routes,
                             plannedFetch: plannedFetch,
-                            avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)))
+                            avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)),
+                            noCache: prefillNoCacheActive)
                         try fetch.binding.validateCoversPairs(routes.sortedPairs,
                                                               pairStart: Int(tile.pairStart),
                                                               pairCount: Int(tile.pairCount))
@@ -2272,6 +2638,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                             argumentBuffer: argumentBuffer,
                             binding: fetch.binding,
                             params: streamedParams,
+                            tilePairRanges: routes.pairRanges(forExpertIDs: expertIDs),
                             pairMicrobatchRows: scratch.layout.routedPairMicrobatchRows,
                             expertBits: model.routedExpertWeightBits)
                         tileCB.commit()
@@ -2876,14 +3243,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                         validTokenCount: startPosition + t))
             }
 
-            for row in 0..<t {
-                qwenFusions.encodeAttnOutputGate(commandBuffer: cb,
-                                                 attn: scratch.attentionOutput,
-                                                 attnOffset: row * qDim * 2,
-                                                 gate: scratch.qwenQGate,
-                                                 gateOffset: row * qDim * 2,
-                                                 n: UInt32(qDim))
-            }
+            // One dispatch over the contiguous t·qDim elements instead of one
+            // per row: the same in-place kernel over the same element order —
+            // bit-identical, t−1 fewer dispatches (Phase 2).
+            qwenFusions.encodeAttnOutputGate(commandBuffer: cb,
+                                             attn: scratch.attentionOutput,
+                                             gate: scratch.qwenQGate,
+                                             n: UInt32(t * qDim))
             encodeInt4Projection(commandBuffer: cb,
                                  family: .o,
                                  weights: oP,
@@ -3270,24 +3636,27 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                             yStrideElements: D,
                                             activation: .silu)
         let sharedGate = try model.sharedExpertGateProj(layer: L)
-        for row in 0..<t {
-            qwenFusions.encodeSharedGate(commandBuffer: sharedCB,
-                                         weights: sharedGate.buffer,
-                                         weightsOffset: Int(sharedGate.offset),
-                                         scales: sharedGate.buffer,
-                                         scalesOffset: Int(sharedGate.scaleOffset),
-                                         biases: sharedGate.buffer,
-                                         biasesOffset: Int(sharedGate.biasOffset),
-                                         x: scratch.denseX, xOffset: row * D * 2,
-                                         h1: scratch.h1, h1Offset: row * D * 2,
-                                         n: UInt32(D), d: UInt32(D))
-        }
+        // One dispatch of t threadgroups instead of one per row (Phase 2):
+        // the kernel indexes its row by the threadgroup id, so the per-row
+        // math is unchanged.
+        qwenFusions.encodeSharedGate(commandBuffer: sharedCB,
+                                     weights: sharedGate.buffer,
+                                     weightsOffset: Int(sharedGate.offset),
+                                     scales: sharedGate.buffer,
+                                     scalesOffset: Int(sharedGate.scaleOffset),
+                                     biases: sharedGate.buffer,
+                                     biasesOffset: Int(sharedGate.biasOffset),
+                                     x: scratch.denseX,
+                                     h1: scratch.h1,
+                                     n: UInt32(D), d: UInt32(D),
+                                     rows: UInt32(t))
         commitCountingPrefill(sharedCB)
-        waitCountingPrefill(sharedCB)
-        if let error = sharedCB.error {
-            throw error
-        }
-        totalGpuRoutedNanos &+= recordGpuTime(sharedCB)
+        // Not waited here (Phase 2): the shared block's only consumer is the
+        // tail combine below, and the queue is in-order, so committing now
+        // lets its GPU time overlap the routed-tile stream's CPU issue work.
+        // The tail's own wait completes it, where its error and GPU time are
+        // recorded. Previously this wait serialized the shared block against
+        // every routed tile, once per chunk per layer.
 
         // Streamed routed-expert tiles (silu), mirroring the Gemma tile loop.
         let metadata = try prefillGroupedMoE.makeStreamedMetadataBuffers(
@@ -3317,13 +3686,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             }
         }
 
+        let ringActive = prefillRingActive && model.ringIsActive
+        if ringActive {
+            // The ring reads the whole layer table; count those bytes the way
+            // the slot path counts a miss per expert.
+            totalPrefillExpertMisses &+= UInt64(cfg.numExperts)
+        }
         let routedTileScheduler = PrefillRoutedTileScheduler(config: schedulerConfig)
         for (tileIndex, tile) in routes.tiles.enumerated() {
             let expertIDs = try PrefillStreamedTileBinding.expertIDs(
                 forTile: tileIndex,
                 routes: routes)
             var plannedFetch: RoutedExpertFetchPlan?
-            if !pendingTiles.isEmpty {
+            if ringActive {
+                // Ring tiles carry no slot plan: the layer's segment is
+                // stable while its tiles run, so tiles pipeline to the depth
+                // bound without the scheduler's drain-before-issue.
+            } else if !pendingTiles.isEmpty {
                 let pendingAssignedSlots = pendingTiles.flatMap(\.fetch.plannedAssignedSlots)
                 if !pendingAssignedSlots.isEmpty {
                     let pendingSlots = Set(pendingAssignedSlots)
@@ -3385,7 +3764,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 tileIndex: tileIndex,
                 routes: routes,
                 plannedFetch: plannedFetch,
-                avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)))
+                avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)),
+                noCache: prefillNoCacheActive,
+                ring: ringActive)
             try fetch.binding.validateCoversPairs(routes.sortedPairs,
                                                   pairStart: Int(tile.pairStart),
                                                   pairCount: Int(tile.pairCount))
@@ -3420,6 +3801,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 argumentBuffer: argumentBuffer,
                 binding: fetch.binding,
                 params: streamedParams,
+                tilePairRanges: routes.pairRanges(forExpertIDs: expertIDs),
                 pairMicrobatchRows: scratch.layout.routedPairMicrobatchRows,
                 activation: .silu,
                 expertBits: model.routedExpertWeightBits)
@@ -3449,16 +3831,17 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                           queryCount: UInt32(t),
                                           topK: UInt32(cfg.topKExperts),
                                           d: UInt32(D))
-        for row in 0..<t {
-            qwenFusions.encodeVecAdd(commandBuffer: tailCB,
-                                     a: scratch.h2, aOffset: row * D * 2,
-                                     b: scratch.h1, bOffset: row * D * 2,
-                                     d: UInt32(D))
-            qwenFusions.encodeVecAdd(commandBuffer: tailCB,
-                                     a: scratch.hidden, aOffset: row * D * 2,
-                                     b: scratch.h2, bOffset: row * D * 2,
-                                     d: UInt32(D))
-        }
+        // One dispatch per contiguous region instead of one per row: the same
+        // kernel over the same element order — bit-identical, fewer
+        // dispatches (Phase 2).
+        qwenFusions.encodeVecAdd(commandBuffer: tailCB,
+                                 a: scratch.h2,
+                                 b: scratch.h1,
+                                 d: UInt32(t * D))
+        qwenFusions.encodeVecAdd(commandBuffer: tailCB,
+                                 a: scratch.hidden,
+                                 b: scratch.h2,
+                                 d: UInt32(t * D))
         commitCountingPrefill(tailCB)
         withExtendedLifetime(metadata) {
             waitCountingPrefill(tailCB)
@@ -3466,6 +3849,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         if let error = tailCB.error {
             throw error
         }
+        // The shared block the tile stream overlapped, completed by the same
+        // wait (the queue is in-order).
+        if let error = sharedCB.error {
+            throw error
+        }
+        totalGpuRoutedNanos &+= recordGpuTime(sharedCB)
         totalGpuRoutedNanos &+= recordGpuTime(tailCB)
 
         if let hook = qwenLayerDebugHook {
@@ -3746,6 +4135,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             phase1HitSplitRoutedBufs = plannedBlobs.map { $0.buffer }
             phase1HitSplitArgBuf = moe.makeRoutedArgumentBuffer(
                 routedBlobs: phase1HitSplitRoutedBufs,
+                routedBlobOffsets: plannedBlobs.map { Int($0.offset) },
                 topK: topK)
             if let argBuf = phase1HitSplitArgBuf, plan.hits > 0, !plan.misses.isEmpty {
                 writeActiveSlots(phase1HitSlots, into: moeHitActiveSlots)
@@ -3821,6 +4211,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         let layerIo = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIoStart
         totalIoNanos &+= layerIo
         let routedBufs = blobs.map { $0.buffer }
+        let routedBlobOffsets = blobs.map { Int($0.offset) }
         let tCb2Start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
         let routedCB = ctx.queue.makeCommandBuffer()!
@@ -3829,6 +4220,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             : nil
         let argBuf = splitArgBuf ?? moe.makeReusedRoutedArgumentBuffer(
             routedBlobs: routedBufs,
+            routedBlobOffsets: routedBlobOffsets,
             topK: topK)
         if splitArgBuf != nil {
             writeActiveSlots(phase1MissSlots, into: moeMissActiveSlots)
@@ -4483,6 +4875,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         // The buffers the split closed, timed together after this layer’s one
         // existing wait. Empty unless `FQ_GDN_SPLIT=1`.
         var gdnSubStages: [(stage: Int, cb: MTLCommandBuffer)] = []
+        // The Qwen4 stage buckets, drained at the same wait. Empty unless
+        // `FQ_QWEN4_BUCKETS=1` (and that flag excludes the GDN split).
+        var qwen4Buckets: [(bucket: PrefillQwen4Bucket, cb: MTLCommandBuffer)] = []
         let t = tokenCount
         let D = cfg.hiddenSize
         let hc = cfg.hyperConnectionCount
@@ -4574,6 +4969,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             let dil  = UInt32(cfg.ngramSize)
             // No batched int8 QMM exists — one decode-style GEMV per projection
             // per token, exactly as the 3.6 GDN body does it.
+            cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
             encodeRepeatedInt8(commandBuffer: cb,
                                weights: keyP,
                                x: scratch.qwen38PleGathered,
@@ -4608,6 +5004,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                                 out: scratch.qwen38PleQueryNormed,
                                                 d: UInt32(D), hc: UInt32(hc),
                                                 tokens: tokens32, eps: eps)
+            cb = splitQwen4Bucket(cb, closing: .pleKeyValue, into: &qwen4Buckets)
             ple.encodeSeqGate(commandBuffer: cb,
                               key: scratch.qwen38PleKeyNormed,
                               query: scratch.qwen38PleQueryNormed,
@@ -4619,6 +5016,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                     gate: scratch.qwen38PleGate,
                                     gated: scratch.qwen38PleGated,
                                     d: UInt32(D), hc: UInt32(hc), tokens: tokens32)
+            cb = splitQwen4Bucket(cb, closing: .pleGate, into: &qwen4Buckets)
             hyperConnection.encodeSeqGroupedRMS(commandBuffer: cb,
                                                 x: scratch.qwen38PleGated,
                                                 gamma: normC.buffer,
@@ -4645,9 +5043,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                gated: scratch.qwen38PleGated,
                                conv: scratch.qwen38PleConvOut,
                                n: tokens32 * planeN)
+            cb = splitQwen4Bucket(cb, closing: .pleConv, into: &qwen4Buckets)
         }
 
         // --- attn mix ---------------------------------------------------------
+        cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
         encodeQwen38SeqMix(commandBuffer: cb,
                            norm: attnMixW.hcNorm, down: attnMixW.mixDown,
                            up: attnMixW.mixUp, blockInject: attnMixW.blockInject,
@@ -4657,6 +5057,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                            scratch: scratch,
                            d: UInt32(D), hc: UInt32(hc), lowrank: UInt32(lowrank),
                            tokens: tokens32, invHc: invHc, eps: eps)
+        cb = splitQwen4Bucket(cb, closing: .hcMix, into: &qwen4Buckets)
         snapRowValue("attnBlockIn", scratch.normed, snapRow * D, into: cb, elements: D)
 
         if isFull {
@@ -4849,6 +5250,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 let nKVHeads = st.numKVHeads
                 let projDim = (nHeads + nKVHeads) * idxDim
 
+                cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
                 encodeInt4Projection(commandBuffer: cb,
                                      family: .kv,
                                      weights: idxQK,
@@ -4859,9 +5261,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                      tokenCount: t,
                                      xStrideElements: D,
                                      yStrideElements: projDim)
-                for row in 0..<t {
-                    let pos = startPosition + row
-                    if let mropePositions, let mropeSection {
+                if let mropePositions, let mropeSection {
+                    // The mRoPE triple varies per row, so this branch stays
+                    // per-row until the kernel grows a positions buffer.
+                    for row in 0..<t {
+                        let pos = startPosition + row
                         let p = mropePositions[mropePositions.startIndex + row]
                         try qsaIndexer.encodeQKPostMRoPE(
                             commandBuffer: cb,
@@ -4882,23 +5286,25 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                             nRot: UInt32(st.nRot),
                             theta: st.theta,
                             eps: st.eps)
-                    } else {
-                        qsaIndexer.encodeQKPost(
-                            commandBuffer: cb,
-                            qk: scratch.qwen38IdxQKProj,
-                            qkOffset: row * projDim * MemoryLayout<Float16>.stride,
-                            qGamma: idxQGamma.buffer,
-                            qGammaOffset: Int(idxQGamma.offset),
-                            qOut: scratch.qwen38IdxQ,
-                            qOutOffset: row * nHeads * idxDim * MemoryLayout<Float16>.stride,
-                            kRaw: lay.rawKeys,
-                            pos: UInt32(pos),
-                            nHeads: UInt32(nHeads),
-                            idxDim: UInt32(idxDim),
-                            nRot: UInt32(st.nRot),
-                            theta: st.theta,
-                            eps: st.eps)
                     }
+                } else {
+                    // One 2D dispatch over (heads, rows) instead of one per
+                    // row (Phase 2): the kernel derives pos = base + row and
+                    // indexes each row's slices.
+                    qsaIndexer.encodeQKPost(
+                        commandBuffer: cb,
+                        qk: scratch.qwen38IdxQKProj,
+                        qGamma: idxQGamma.buffer,
+                        qGammaOffset: Int(idxQGamma.offset),
+                        qOut: scratch.qwen38IdxQ,
+                        kRaw: lay.rawKeys,
+                        pos: UInt32(startPosition),
+                        nHeads: UInt32(nHeads),
+                        idxDim: UInt32(idxDim),
+                        nRot: UInt32(st.nRot),
+                        theta: st.theta,
+                        eps: st.eps,
+                        rows: UInt32(t))
                 }
                 // The indexer's own q and its raw key timeline, after the
                 // projection and the layer norms. The keys are the interesting
@@ -4999,6 +5405,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                         r: UInt32(r),
                         budget: UInt32(st.budget))
                 }
+                cb = splitQwen4Bucket(cb, closing: .qsaIndexer, into: &qwen4Buckets)
             }
 
             // Per row, exactly as decode: the dense rows take the whole
@@ -5015,68 +5422,97 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             }
             let kBuf = kv.keyBuffer(layer: L, validTokenCount: endPosition)
             let vBuf = kv.valueBuffer(layer: L, validTokenCount: endPosition)
-            for row in 0..<t {
-                let pos = startPosition + row
-                if idxCapacity >= pos + 1 {
-                    attention.encodeFull(commandBuffer: cb,
-                                         q: scratch.q, qOffset: row * qDim * 2,
-                                         k: kBuf, kOffset: 0,
-                                         v: vBuf, vOffset: 0,
-                                         out: scratch.attentionOutput,
-                                         outOffset: row * qDim * 2,
-                                         headDim: UInt32(headDim),
-                                         numQHeads: UInt32(numQ),
-                                         numKVHeads: UInt32(numKV),
-                                         seqLen: UInt32(pos + 1),
-                                         scale: nil)   // rsqrt(head_dim)
-                } else {
-                    // The selection fills its width exactly, so the cell count
-                    // is `capacity` without reading back the kernel's counter.
-                    attention.encodeFullCells(
-                        commandBuffer: cb,
-                        q: scratch.q, qOffset: row * qDim * 2,
-                        k: kBuf, kOffset: 0,
-                        v: vBuf, vOffset: 0,
-                        cells: scratch.qwen38Cells,
-                        cellsOffset: row * idxCapacity * MemoryLayout<UInt32>.stride,
-                        out: scratch.attentionOutput, outOffset: row * qDim * 2,
-                        headDim: UInt32(headDim),
-                        numQHeads: UInt32(numQ),
-                        numKVHeads: UInt32(numKV),
-                        nCells: UInt32(idxCapacity),
-                        scale: nil)   // rsqrt(head_dim)
-                }
-                // A0c: the split-KV accumulator this row's merge folded — the
-                // per-chunk `(m, d)` from `attention_decode_partial`, which the
-                // combine turns into its weights. It is the one buffer in this
-                // path no other stage covers, and the one whose content depends
-                // on every row that ran before this one: a combine that folded a
-                // stale partial shows up here, a kernel that disagrees with
-                // itself on identical inputs does not.
-                //
-                // Hashed immediately after this row's two passes, so what lands
-                // in the dump is what this row saw before the next row rewrites
-                // the same region.
-                if rowHash != nil {
-                    let scratch = attention.splitScratchForDiagnostics
-                    // The row's live region is `numQHeads * numChunks`
-                    // floats from the base — the kernels index it
-                    // `q_head * NC + chunk` — and `NC` is the same
-                    // `chunkCount` the encoder used for this row.
-                    let mdBytes = numQ * Attention.chunkCount(effLen: pos + 1)
-                        * MemoryLayout<Float>.stride
-                    encodeRowHash(scratch.m, layer: L, stage: 14,
-                                  rowCount: 1, rowBase: pos,
-                                  rowStrideBytes: mdBytes, rowBytes: mdBytes,
-                                  into: cb)
-                    encodeRowHash(scratch.d, layer: L, stage: 15,
-                                  rowCount: 1, rowBase: pos,
-                                  rowStrideBytes: mdBytes, rowBytes: mdBytes,
-                                  into: cb)
+            // Only label this "QSA attention" where the selection exists; a
+            // full layer without an indexer takes the dense path for every row.
+            if qsaLayer != nil {
+                cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
+            }
+            if scratch.layout.attentionRowBatchRows > 0 {
+                // Phase 2's last per-token loop, batched: one split per row
+                // group instead of one per row. The kernels keep the decode
+                // body, so this is the same arithmetic with a row dimension on
+                // the grid (see `Attention.encodeFullRows`).
+                encodeQwen38PrefillAttentionRowBatches(
+                    commandBuffer: cb,
+                    attention: attention,
+                    scratch: scratch,
+                    kBuf: kBuf, vBuf: vBuf,
+                    startPosition: startPosition,
+                    tokenCount: t,
+                    idxCapacity: idxCapacity,
+                    layer: L,
+                    headDim: headDim,
+                    numQ: numQ,
+                    numKV: numKV,
+                    qDim: qDim)
+            } else {
+                for row in 0..<t {
+                    let pos = startPosition + row
+                    if idxCapacity >= pos + 1 {
+                        attention.encodeFull(commandBuffer: cb,
+                                             q: scratch.q, qOffset: row * qDim * 2,
+                                             k: kBuf, kOffset: 0,
+                                             v: vBuf, vOffset: 0,
+                                             out: scratch.attentionOutput,
+                                             outOffset: row * qDim * 2,
+                                             headDim: UInt32(headDim),
+                                             numQHeads: UInt32(numQ),
+                                             numKVHeads: UInt32(numKV),
+                                             seqLen: UInt32(pos + 1),
+                                             scale: nil)   // rsqrt(head_dim)
+                    } else {
+                        // The selection fills its width exactly, so the cell
+                        // count is `capacity` without reading back the
+                        // kernel's counter.
+                        attention.encodeFullCells(
+                            commandBuffer: cb,
+                            q: scratch.q, qOffset: row * qDim * 2,
+                            k: kBuf, kOffset: 0,
+                            v: vBuf, vOffset: 0,
+                            cells: scratch.qwen38Cells,
+                            cellsOffset: row * idxCapacity * MemoryLayout<UInt32>.stride,
+                            out: scratch.attentionOutput, outOffset: row * qDim * 2,
+                            headDim: UInt32(headDim),
+                            numQHeads: UInt32(numQ),
+                            numKVHeads: UInt32(numKV),
+                            nCells: UInt32(idxCapacity),
+                            scale: nil)   // rsqrt(head_dim)
+                    }
+                    // A0c: the split-KV accumulator this row's merge folded —
+                    // the per-chunk `(m, d)` from `attention_decode_partial`,
+                    // which the combine turns into its weights. It is the one
+                    // buffer in this path no other stage covers, and the one
+                    // whose content depends on every row that ran before this
+                    // one: a combine that folded a stale partial shows up here,
+                    // a kernel that disagrees with itself on identical inputs
+                    // does not.
+                    //
+                    // Hashed immediately after this row's two passes, so what
+                    // lands in the dump is what this row saw before the next row
+                    // rewrites the same region.
+                    if rowHash != nil {
+                        let splitScratch = attention.splitScratchForDiagnostics
+                        // The row's live region is `numQHeads * numChunks`
+                        // floats from the base — the kernels index it
+                        // `q_head * NC + chunk` — and `NC` is the same
+                        // `chunkCount` the encoder used for this row.
+                        let mdBytes = numQ * Attention.chunkCount(effLen: pos + 1)
+                            * MemoryLayout<Float>.stride
+                        encodeRowHash(splitScratch.m, layer: L, stage: 14,
+                                      rowCount: 1, rowBase: pos,
+                                      rowStrideBytes: mdBytes, rowBytes: mdBytes,
+                                      into: cb)
+                        encodeRowHash(splitScratch.d, layer: L, stage: 15,
+                                      rowCount: 1, rowBase: pos,
+                                      rowStrideBytes: mdBytes, rowBytes: mdBytes,
+                                      into: cb)
+                    }
                 }
             }
+            if qsaLayer != nil {
+                cb = splitQwen4Bucket(cb, closing: .qsaAttention, into: &qwen4Buckets)
+            }
 
-            for row in 0..<t {
             // A1: the QSA selection for the whole chunk, one row per position, at the
             // selection width. Hashed here — after the row loop that writes it, not
             // inside it — because a partial selection would fingerprint as a
@@ -5094,13 +5530,14 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                           rowCount: t, rowBase: startPosition,
                           rowStrideBytes: qDim * MemoryLayout<Float16>.stride,
                           into: cb)
-                qwenFusions.encodeAttnOutputGate(commandBuffer: cb,
-                                                 attn: scratch.attentionOutput,
-                                                 attnOffset: row * qDim * 2,
-                                                 gate: scratch.qwenQGate,
-                                                 gateOffset: row * qDim * 2,
-                                                 n: UInt32(qDim))
-            }
+            // One dispatch over the contiguous t·qDim elements instead of one
+            // per row: the same in-place kernel over the same element order —
+            // bit-identical, t−1 fewer dispatches (Phase 2). The A2 hash above
+            // reads the pre-gate rows first, exactly as the per-row form did.
+            qwenFusions.encodeAttnOutputGate(commandBuffer: cb,
+                                             attn: scratch.attentionOutput,
+                                             gate: scratch.qwenQGate,
+                                             n: UInt32(t * qDim))
             encodeInt4Projection(commandBuffer: cb,
                                  family: .o,
                                  weights: oP,
@@ -5339,6 +5776,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         // After the attention block's write-back, before the routed tail.
         encodePlaneRowHash(scratch, layer: L, stage: 1, tokenCount: t,
                            rowBase: startPosition, into: cb)
+        cb = splitQwen4Bucket(cb, closing: .other, into: &qwen4Buckets)
         encodeQwen38SeqMix(commandBuffer: cb,
                            norm: ffnMixW.hcNorm, down: ffnMixW.mixDown,
                            up: ffnMixW.mixUp, blockInject: ffnMixW.blockInject,
@@ -5348,6 +5786,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                            scratch: scratch,
                            d: UInt32(D), hc: UInt32(hc), lowrank: UInt32(lowrank),
                            tokens: tokens32, invHc: invHc, eps: eps)
+        cb = splitQwen4Bucket(cb, closing: .hcMix, into: &qwen4Buckets)
         snapRowValue("ffnBlockIn", scratch.denseX, snapRow * D, into: cb, elements: D)
 
         // Router (both layer types): plain softmax over all experts, top-8
@@ -5394,6 +5833,21 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             }
         }
         gdnSubStages.removeAll()
+        // The Qwen4 buckets, same contract: committed before the layer's wait,
+        // timed after it.
+        for sub in qwen4Buckets {
+            guard sub.cb.status == .completed else { continue }
+            switch sub.bucket {
+            case .pleKeyValue: totalGpuPleKeyValueNanos &+= recordGpuTime(sub.cb)
+            case .pleGate: totalGpuPleGateNanos &+= recordGpuTime(sub.cb)
+            case .pleConv: totalGpuPleConvNanos &+= recordGpuTime(sub.cb)
+            case .hcMix: totalGpuHcMixNanos &+= recordGpuTime(sub.cb)
+            case .qsaIndexer: totalGpuQsaIndexerNanos &+= recordGpuTime(sub.cb)
+            case .qsaAttention: totalGpuQsaAttentionNanos &+= recordGpuTime(sub.cb)
+            case .other: totalGpuQwen4OtherNanos &+= recordGpuTime(sub.cb)
+            }
+        }
+        qwen4Buckets.removeAll()
         drainSnapshots()
 
         // CPU readback of the router indices → expert grouping, as in decode.
@@ -5455,24 +5909,27 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                             yStrideElements: D,
                                             activation: .silu)
         let sharedGate = try model.sharedExpertGateProj(layer: L)
-        for row in 0..<t {
-            qwenFusions.encodeSharedGate(commandBuffer: sharedCB,
-                                         weights: sharedGate.buffer,
-                                         weightsOffset: Int(sharedGate.offset),
-                                         scales: sharedGate.buffer,
-                                         scalesOffset: Int(sharedGate.scaleOffset),
-                                         biases: sharedGate.buffer,
-                                         biasesOffset: Int(sharedGate.biasOffset),
-                                         x: scratch.denseX, xOffset: row * D * 2,
-                                         h1: scratch.h1, h1Offset: row * D * 2,
-                                         n: UInt32(D), d: UInt32(D))
-        }
+        // One dispatch of t threadgroups instead of one per row (Phase 2):
+        // the kernel indexes its row by the threadgroup id, so the per-row
+        // math is unchanged.
+        qwenFusions.encodeSharedGate(commandBuffer: sharedCB,
+                                     weights: sharedGate.buffer,
+                                     weightsOffset: Int(sharedGate.offset),
+                                     scales: sharedGate.buffer,
+                                     scalesOffset: Int(sharedGate.scaleOffset),
+                                     biases: sharedGate.buffer,
+                                     biasesOffset: Int(sharedGate.biasOffset),
+                                     x: scratch.denseX,
+                                     h1: scratch.h1,
+                                     n: UInt32(D), d: UInt32(D),
+                                     rows: UInt32(t))
         commitCountingPrefill(sharedCB)
-        waitCountingPrefill(sharedCB)
-        if let error = sharedCB.error {
-            throw error
-        }
-        totalGpuRoutedNanos &+= recordGpuTime(sharedCB)
+        // Not waited here (Phase 2): the shared block's only consumer is the
+        // tail combine below, and the queue is in-order, so committing now
+        // lets its GPU time overlap the routed-tile stream's CPU issue work.
+        // The tail's own wait completes it, where its error and GPU time are
+        // recorded. Previously this wait serialized the shared block against
+        // every routed tile, once per chunk per layer.
 
         // Streamed routed-expert tiles (silu), mirroring the Gemma tile loop.
         let metadata = try prefillGroupedMoE.makeStreamedMetadataBuffers(
@@ -5502,13 +5959,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             }
         }
 
+        let ringActive = prefillRingActive && model.ringIsActive
+        if ringActive {
+            // The ring reads the whole layer table; count those bytes the way
+            // the slot path counts a miss per expert.
+            totalPrefillExpertMisses &+= UInt64(cfg.numExperts)
+        }
         let routedTileScheduler = PrefillRoutedTileScheduler(config: schedulerConfig)
         for (tileIndex, tile) in routes.tiles.enumerated() {
             let expertIDs = try PrefillStreamedTileBinding.expertIDs(
                 forTile: tileIndex,
                 routes: routes)
             var plannedFetch: RoutedExpertFetchPlan?
-            if !pendingTiles.isEmpty {
+            if ringActive {
+                // Ring tiles carry no slot plan: the layer's segment is
+                // stable while its tiles run, so tiles pipeline to the depth
+                // bound without the scheduler's drain-before-issue.
+            } else if !pendingTiles.isEmpty {
                 let pendingAssignedSlots = pendingTiles.flatMap(\.fetch.plannedAssignedSlots)
                 if !pendingAssignedSlots.isEmpty {
                     let pendingSlots = Set(pendingAssignedSlots)
@@ -5570,7 +6037,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 tileIndex: tileIndex,
                 routes: routes,
                 plannedFetch: plannedFetch,
-                avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)))
+                avoidingSlots: Set(pendingTiles.flatMap(\.fetch.plannedAssignedSlots)),
+                noCache: prefillNoCacheActive,
+                ring: ringActive)
             try fetch.binding.validateCoversPairs(routes.sortedPairs,
                                                   pairStart: Int(tile.pairStart),
                                                   pairCount: Int(tile.pairCount))
@@ -5605,6 +6074,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 argumentBuffer: argumentBuffer,
                 binding: fetch.binding,
                 params: streamedParams,
+                tilePairRanges: routes.pairRanges(forExpertIDs: expertIDs),
                 pairMicrobatchRows: scratch.layout.routedPairMicrobatchRows,
                 activation: .silu,
                 expertBits: model.routedExpertWeightBits)
@@ -5635,12 +6105,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                           queryCount: UInt32(t),
                                           topK: UInt32(cfg.topKExperts),
                                           d: UInt32(D))
-        for row in 0..<t {
-            qwenFusions.encodeVecAdd(commandBuffer: tailCB,
-                                     a: scratch.h2, aOffset: row * D * 2,
-                                     b: scratch.h1, bOffset: row * D * 2,
-                                     d: UInt32(D))
-        }
+        // One dispatch over the contiguous t·D elements instead of one per
+        // row: the same kernel over the same element order — bit-identical,
+        // t−1 fewer dispatches (Phase 2).
+        qwenFusions.encodeVecAdd(commandBuffer: tailCB,
+                                 a: scratch.h2,
+                                 b: scratch.h1,
+                                 d: UInt32(t * D))
         snapRowValue("mlpBlockIn", scratch.h2, snapRow * D, into: tailCB,
                      elements: D)
         snapRowValue("sharedOut", scratch.h1, snapRow * D, into: tailCB,
@@ -5664,6 +6135,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         if let error = tailCB.error {
             throw error
         }
+        // The shared block the tile stream overlapped, completed by the same
+        // wait (the queue is in-order).
+        if let error = sharedCB.error {
+            throw error
+        }
+        totalGpuRoutedNanos &+= recordGpuTime(sharedCB)
         totalGpuRoutedNanos &+= recordGpuTime(tailCB)
         drainSnapshots()
 
@@ -5674,6 +6151,118 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             return nextCB
         }
         return cb
+    }
+
+    /// The Qwen 3.8 prefill attention rows, batched (Phase 2's last per-token
+    /// loop). Rows are grouped by `chunkCount`: the split geometry is a
+    /// function of the row's position, and the kernels take it as a function
+    /// constant, so a group shares one. The dense rows `[0, denseEnd)` attend
+    /// the timeline; the rest attend their QSA cell list (a different kernel,
+    /// and a contiguous row range). Each group is tiled to the scratch's
+    /// `attentionRowBatchRows`.
+    ///
+    /// The per-row split stays available behind `FQ_ATTN_ROW_BATCH=0` as the
+    /// A/B control.
+    private func encodeQwen38PrefillAttentionRowBatches(
+        commandBuffer cb: MTLCommandBuffer,
+        attention: Attention,
+        scratch: PrefillChunkScratchBuffers,
+        kBuf: MTLBuffer, vBuf: MTLBuffer,
+        startPosition: Int,
+        tokenCount t: Int,
+        idxCapacity: Int,
+        layer L: Int,
+        headDim: Int,
+        numQ: Int,
+        numKV: Int,
+        qDim: Int
+    ) {
+        let batch = scratch.layout.attentionRowBatchRows
+        guard batch > 0 else { return }
+        let qRowBytes = qDim * MemoryLayout<Float16>.stride
+        let mPartial = scratch.attentionMPartial
+        let dPartial = scratch.attentionDPartial
+        let oPartial = scratch.attentionOPartial
+
+        // A0c's row fingerprint, one batch at a time: the same per-row
+        // `numQHeads · numChunks` region the scalar path hashes, now at the
+        // batch layout's row stride (the combine indexes it `[row][head][chunk]`).
+        func hashPartials(numChunks: Int, rows: Int, firstRow: Int) {
+            guard rowHash != nil else { return }
+            let mdBytes = numQ * numChunks * MemoryLayout<Float>.stride
+            encodeRowHash(mPartial, layer: L, stage: 14,
+                          rowCount: rows, rowBase: startPosition + firstRow,
+                          rowStrideBytes: mdBytes, srcRowBase: 0,
+                          rowBytes: mdBytes, into: cb)
+            encodeRowHash(dPartial, layer: L, stage: 15,
+                          rowCount: rows, rowBase: startPosition + firstRow,
+                          rowStrideBytes: mdBytes, srcRowBase: 0,
+                          rowBytes: mdBytes, into: cb)
+        }
+
+        // Dense rows: `pos + 1 <= idxCapacity`. Rows 0..14 of the whole
+        // sequence each have their own `chunkCount` (1..15); every later row
+        // is 16, so in practice the first chunk has sixteen tiny groups and
+        // everything after it is one large group.
+        let denseEnd = min(t, max(0, idxCapacity - startPosition))
+        var r = 0
+        while r < denseEnd {
+            let numChunks = Attention.chunkCount(effLen: startPosition + r + 1)
+            var groupEnd = r + 1
+            while groupEnd < denseEnd,
+                  Attention.chunkCount(effLen: startPosition + groupEnd + 1) == numChunks {
+                groupEnd += 1
+            }
+            var g = r
+            while g < groupEnd {
+                let rows = min(batch, groupEnd - g)
+                attention.encodeFullRows(
+                    commandBuffer: cb,
+                    q: scratch.q, qOffset: g * qRowBytes,
+                    k: kBuf, v: vBuf,
+                    out: scratch.attentionOutput, outOffset: g * qRowBytes,
+                    rows: rows,
+                    seqBase: UInt32(startPosition + g + 1),
+                    mPartial: mPartial, dPartial: dPartial, oPartial: oPartial,
+                    headDim: UInt32(headDim),
+                    numQHeads: UInt32(numQ),
+                    numKVHeads: UInt32(numKV),
+                    numChunks: numChunks,
+                    scale: nil)   // rsqrt(head_dim)
+                hashPartials(numChunks: numChunks, rows: rows, firstRow: g)
+                g += rows
+            }
+            r = groupEnd
+        }
+
+        // Cells rows: everything at or past the selection width. The width is
+        // the same for every row and a row fills it exactly, so one chunking
+        // serves the whole range.
+        let cellsStart = max(0, idxCapacity - startPosition)
+        if cellsStart < t {
+            let numChunks = Attention.chunkCount(effLen: idxCapacity)
+            let cellsRowBytes = idxCapacity * MemoryLayout<UInt32>.stride
+            var g = cellsStart
+            while g < t {
+                let rows = min(batch, t - g)
+                attention.encodeFullCellsRows(
+                    commandBuffer: cb,
+                    q: scratch.q, qOffset: g * qRowBytes,
+                    k: kBuf, v: vBuf,
+                    cells: scratch.qwen38Cells, cellsOffset: g * cellsRowBytes,
+                    nCells: UInt32(idxCapacity),
+                    out: scratch.attentionOutput, outOffset: g * qRowBytes,
+                    rows: rows,
+                    mPartial: mPartial, dPartial: dPartial, oPartial: oPartial,
+                    headDim: UInt32(headDim),
+                    numQHeads: UInt32(numQ),
+                    numKVHeads: UInt32(numKV),
+                    numChunks: numChunks,
+                    scale: nil)   // rsqrt(head_dim)
+                hashPartials(numChunks: numChunks, rows: rows, firstRow: g)
+                g += rows
+            }
+        }
     }
 
     /// Qwen 3.8 Flash-Next hyper-connection mix stage — llama `build_hc_mix`

@@ -471,6 +471,21 @@ public final class KVCacheManager {
         }
     }
 
+    /// Move the cursor back to `newPosition` without touching the stored rows.
+    ///
+    /// The rows past the cursor are stale until the next prefill overwrites
+    /// them; the attention kernels read only `[0, position)`. This is the KV
+    /// half of a state checkpoint: the prefix's K/V is still exactly the bytes
+    /// written for it, and the recurrent state is restored from the same
+    /// checkpoint. `reset()` is the only thing that returns pages to the OS;
+    /// a rewind keeps them, because a branch re-prefills immediately.
+    public func rewind(to newPosition: Int) {
+        precondition(newPosition >= 0, "rewind position must be non-negative")
+        precondition(newPosition <= position,
+                     "rewind to \(newPosition) is past the cursor \(position)")
+        position = newPosition
+    }
+
     private func validateRange(start: Int, count: Int) {
         precondition(count >= 0, "count must be non-negative")
         precondition(start >= 0, "start must be non-negative")

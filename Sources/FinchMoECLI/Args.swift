@@ -17,6 +17,8 @@ public struct Args: Equatable, Sendable {
     public var expertCacheSlots: Int?
     public var directExpertCache: Bool
     public var prefillChunkTokens: Int
+    /// `--prefill-auto`: the Phase 1 planner picks the chunk per request.
+    public var prefillAuto: Bool
     /// `--kv-int8`: store full-attention K/V as int8 plus per-64-block fp16 scales.
     public var kvInt8: Bool
     /// Prefill routed-expert tile pipeline: how many tiles may be in flight,
@@ -43,6 +45,7 @@ public struct Args: Equatable, Sendable {
                 expertCacheSlots: Int? = nil,
                 directExpertCache: Bool = false,
                 prefillChunkTokens: Int = RuntimeConfiguration.defaultPrefillChunkTokens,
+                prefillAuto: Bool = false,
                 kvInt8: Bool = false,
                 prefillTileDepth: Int = 1,
                 prefillTileExperts: Int = 8,
@@ -63,6 +66,7 @@ public struct Args: Equatable, Sendable {
         self.expertCacheSlots = expertCacheSlots
         self.directExpertCache = directExpertCache
         self.prefillChunkTokens = prefillChunkTokens
+        self.prefillAuto = prefillAuto
         self.kvInt8 = kvInt8
         self.prefillTileDepth = prefillTileDepth
         self.prefillTileExperts = prefillTileExperts
@@ -154,6 +158,11 @@ extension Args {
                                 divisor: a larger chunk cuts expert bytes read
                                 roughly in proportion. Prefill scratch grows
                                 ~154 KiB per token on Qwen 3.6.
+      --prefill-auto
+            The Phase 1 planner picks the chunk per request against the
+            probed host tier (install volume + FINCHMOE_IO_NOCACHE) and
+            shapes balanced spans; --prefill-chunk-tokens is the baseline
+            the pick must beat by >=5 % and >=2 s.
       --verify <mode>           Integrity policy. auto (default) uses
                                 verified-install.json when one is present and
                                 valid and falls back to hashing otherwise;
@@ -187,6 +196,7 @@ extension Args {
         var expertCacheSlots: Int?
         var directExpertCache = false
         var prefillChunkTokens = RuntimeConfiguration.defaultPrefillChunkTokens
+        var prefillAuto = false
         var kvInt8 = false
         var prefillTileDepth = 1
         var prefillTileExperts = 8
@@ -227,6 +237,11 @@ extension Args {
                     throw ArgsError.invalidValue(flag: flag, value: value)
                 }
                 prefillChunkTokens = parsed
+            case "--prefill-auto":
+                // A bare flag, like --quiet: the value-taking cases advance the
+                // cursor inside takeValue, this one has to advance it itself.
+                prefillAuto = true
+                index += 1
             case "--kv-int8":
                 // A bare flag, like --quiet: the value-taking cases advance the
                 // cursor inside takeValue, this one has to advance it itself or
@@ -340,6 +355,7 @@ extension Args {
                     expertCacheSlots: expertCacheSlots,
                     directExpertCache: directExpertCache,
                     prefillChunkTokens: prefillChunkTokens,
+                    prefillAuto: prefillAuto,
                     kvInt8: kvInt8,
                     prefillTileDepth: prefillTileDepth,
                     prefillTileExperts: prefillTileExperts,

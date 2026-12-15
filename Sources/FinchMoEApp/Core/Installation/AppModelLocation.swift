@@ -206,7 +206,7 @@ enum AppModelLocation {
     /// checkout scan above and the app-owned scan below so the two cannot
     /// disagree about which installed model wins at launch.
     ///
-    /// These are the nineteen picker rows' install names, in that order. A
+    /// These are the twenty-one picker rows' install names, in that order. A
     /// vision row sits immediately before its text sibling: when both
     /// directories exist, the vision install can do everything the text one
     /// can, so it wins at launch; a text-only install resolves exactly as
@@ -215,6 +215,7 @@ enum AppModelLocation {
         .qwen3_6_abliterated_vision, .qwen3_6_abliterated,
         .qwen3_6_abliterated_3bit_vision, .qwen3_6_abliterated_3bit,
         .qwen3_6, .qwen3_6_3bit_vision, .qwen3_6_3bit,
+        .qwen4_4bit_vision, .qwen4_3bit_vision,
         .qwen3_8_abliterated_vision, .qwen3_8_abliterated,
         .qwen3_8_abliterated_3bit_vision, .qwen3_8_abliterated_3bit,
         .qwen3_8_abliterated_2bit_vision, .qwen3_8_abliterated_2bit,

@@ -263,21 +263,27 @@ final class MoE {
     }
 
     func makeRoutedArgumentBuffer(routedBlobs: [MTLBuffer],
-                                         topK: UInt32) -> MTLBuffer? {
+                                  routedBlobOffsets: [Int]? = nil,
+                                  topK: UInt32) -> MTLBuffer? {
         validate(routedBlobs: routedBlobs, topK: topK)
         guard let buffer = routedBlobs.first?.device.makeBuffer(
             length: routedArgEncoder.encodedLength,
             options: .storageModeShared) else {
             return nil
         }
-        encodeRoutedArgumentBuffer(buffer, routedBlobs: routedBlobs)
+        encodeRoutedArgumentBuffer(buffer,
+                                   routedBlobs: routedBlobs,
+                                   routedBlobOffsets: routedBlobOffsets)
         return buffer
     }
 
     func makeReusedRoutedArgumentBuffer(routedBlobs: [MTLBuffer],
-                                               topK: UInt32) -> MTLBuffer {
+                                        routedBlobOffsets: [Int]? = nil,
+                                        topK: UInt32) -> MTLBuffer {
         validate(routedBlobs: routedBlobs, topK: topK)
-        encodeRoutedArgumentBuffer(reusableRoutedArgBuffer, routedBlobs: routedBlobs)
+        encodeRoutedArgumentBuffer(reusableRoutedArgBuffer,
+                                   routedBlobs: routedBlobs,
+                                   routedBlobOffsets: routedBlobOffsets)
         return reusableRoutedArgBuffer
     }
 
@@ -463,10 +469,18 @@ final class MoE {
     }
 
     private func encodeRoutedArgumentBuffer(_ buffer: MTLBuffer,
-                                            routedBlobs: [MTLBuffer]) {
+                                            routedBlobs: [MTLBuffer],
+                                            routedBlobOffsets: [Int]? = nil) {
+        precondition(routedBlobOffsets == nil
+                        || routedBlobOffsets!.count == routedBlobs.count,
+                     "one blob offset per routed expert")
         routedArgEncoder.setArgumentBuffer(buffer, offset: 0)
         for (index, blob) in routedBlobs.enumerated() {
-            routedArgEncoder.setBuffer(blob, offset: 0, index: index)
+            // The per-expert slot path binds at 0; the cross-layer ring binds
+            // each expert at its offset inside the shared segment buffer.
+            routedArgEncoder.setBuffer(blob,
+                                       offset: routedBlobOffsets?[index] ?? 0,
+                                       index: index)
         }
     }
 

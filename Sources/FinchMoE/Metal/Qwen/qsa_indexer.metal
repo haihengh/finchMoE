@@ -75,9 +75,14 @@ constant constexpr uint kIdxMaxHeads     = 8;    // threadgroup-memory cap, one 
 // ============================================================================
 // idx_qk_post — indexer query/key post-processing.
 //
-// Grid = nHeads + 1 threadgroups of kIdxThreads:
-//   tg < nHeads: q_out[tg] = rope(rmsnorm(qk[tg], q_gamma), pos)
-//   tg == nHeads: k_raw[pos] = qk[nHeads]        (verbatim — the raw timeline)
+// Grid = rows * (nHeads + 1) threadgroups of kIdxThreads (flattened — MSL
+// input declarations must be uniformly scalar or uniformly vector, so the
+// row is folded into the flat group index):
+//   head < nHeads: q_out[row, head] = rope(rmsnorm(qk[row, head], q_gamma), pos)
+//   head == nHeads: k_raw[pos] = qk[row, nHeads] (verbatim — the raw timeline)
+// with row = tg / (nHeads+1), head = tg % (nHeads+1), pos = base_pos + row.
+// A whole prefill chunk batches into one dispatch; the decode path
+// dispatches one row exactly as before.
 //
 // The RMS reduction is two-stage SIMD-group (qwen_block_sum); the rope needs
 // the normalised vector, so it lands in threadgroup memory the way
@@ -85,11 +90,11 @@ constant constexpr uint kIdxMaxHeads     = 8;    // threadgroup-memory cap, one 
 // ============================================================================
 [[kernel, max_total_threads_per_threadgroup(kIdxThreads)]]
 void idx_qk_post(
-    device const half*   qk        [[buffer(0)]],  // [(nHeads+kvHeads)*idxDim] FP16 GEMV out
+    device const half*   qk        [[buffer(0)]],  // [rows][(nHeads+kvHeads)*idxDim] FP16 GEMV out
     device const bfloat* q_gamma   [[buffer(1)]],  // [idxDim] BF16, 1+w already baked
-    device       half*   q_out     [[buffer(2)]],  // [nHeads*idxDim] FP16 norm+roped
+    device       half*   q_out     [[buffer(2)]],  // [rows][nHeads*idxDim] FP16 norm+roped
     device       half*   k_raw     [[buffer(3)]],  // [cap*idxDim] FP16 raw-key timeline
-    constant     uint&   pos       [[buffer(4)]],  // query position
+    constant     uint&   base_pos  [[buffer(4)]],  // the chunk's first position; pos = base_pos + row
     constant     uint&   n_heads   [[buffer(5)]],
     constant     uint&   idx_dim   [[buffer(6)]],
     constant     uint&   n_rot     [[buffer(7)]],  // rotated leading dims (64 = the model's rope width)
@@ -105,10 +110,17 @@ void idx_qk_post(
     threadgroup half  staged[kIdxMaxDim];
     threadgroup float partial[kQwenMaxSimdGroups];
 
-    if (tg == n_heads) {
+    const uint heads_per_row = n_heads + 1u;
+    const uint row = tg / heads_per_row;
+    const uint head = tg % heads_per_row;
+    const uint pos = base_pos + row;
+    const uint qkRow = row * heads_per_row * idx_dim;
+    const uint outRow = row * n_heads * idx_dim;
+
+    if (head == n_heads) {
         // Shared key head: the indexer cache holds keys raw, because pooling
         // precedes both the norm and the rotation (:533-538).
-        device const half* src = qk + n_heads * idx_dim;
+        device const half* src = qk + qkRow + n_heads * idx_dim;
         device       half* dst = k_raw + (size_t)pos * idx_dim;
         for (uint i = lid; i < idx_dim; i += lsize) {
             dst[i] = src[i];
@@ -116,7 +128,7 @@ void idx_qk_post(
         return;
     }
 
-    device const half* src = qk + tg * idx_dim;
+    device const half* src = qk + qkRow + head * idx_dim;
 
     float acc = 0.0f;
     for (uint i = lid; i < idx_dim; i += lsize) {
@@ -133,7 +145,7 @@ void idx_qk_post(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint half_rot = n_rot / 2u;
-    device half* out = q_out + tg * idx_dim;
+    device half* out = q_out + outRow + head * idx_dim;
     if (lid < half_rot) {
         float x0 = float(staged[lid]);
         float x1 = float(staged[lid + half_rot]);

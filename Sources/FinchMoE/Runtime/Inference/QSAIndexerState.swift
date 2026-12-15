@@ -207,4 +207,90 @@ final class QSAIndexerState {
             memset(layers[i].cellCount.contents(), 0, layers[i].cellCount.length)
         }
     }
+
+    /// The positional part of the indexer state a checkpoint must carry: the
+    /// raw key timeline `[0, position)` and the pooled blocks `[0,
+    /// pooledBlocks)` for every full layer. `cells`/`cellCount` are per-step
+    /// selection scratch, rebuilt by the next prefill, so they are not state.
+    struct Checkpoint: Sendable {
+        let position: Int
+        let pooledBlocks: [Int]
+        let rawKeys: [QSAStateSlice]
+        let pooled: [QSAStateSlice]
+
+        var byteCount: Int {
+            rawKeys.reduce(0) { $0 + $1.byteCount }
+                + pooled.reduce(0) { $0 + $1.byteCount }
+        }
+    }
+
+    /// The buffers are fp16; code them through the state codec when the value
+    /// count is whole 32-value blocks (it always is for the real geometry —
+    /// `idxDim` is 128), else keep the exact bytes. The raw timeline dominates
+    /// a long checkpoint: at 32K, Qwen4's 10 full layers are ~84 MB fp16.
+    private static func slice(fp16 source: UnsafeRawPointer,
+                              valueCount: Int,
+                              coded: Bool) -> QSAStateSlice {
+        if coded, let c = StateCodec.encode(fp16: source, valueCount: valueCount) {
+            return .int8(c)
+        }
+        return .exact(Data(bytes: source,
+                           count: valueCount * MemoryLayout<Float16>.size))
+    }
+
+    func checkpoint(position: Int, coded: Bool = true) -> Checkpoint {
+        // The raw-key buffers are the maxContext timeline; derive the bound
+        // from the allocation rather than storing maxContext a second time.
+        let rows = layers.first.map {
+            $0.rawKeys.length / MemoryLayout<Float16>.size / idxDim
+        } ?? 0
+        let clipped = max(0, min(position, rows))
+        return Checkpoint(
+            position: clipped,
+            pooledBlocks: layers.map(\.pooledBlocks),
+            rawKeys: layers.map { layer in
+                Self.slice(fp16: layer.rawKeys.contents(),
+                           valueCount: clipped * idxDim,
+                           coded: coded)
+            },
+            pooled: layers.enumerated().map { _, layer in
+                let blocks = max(0, min(layer.pooledBlocks, maxBlocks))
+                return Self.slice(fp16: layer.pooled.contents(),
+                                  valueCount: blocks * idxDim,
+                                  coded: coded)
+            })
+    }
+
+    /// Restore the timeline prefix and the pooled block count. The rows past
+    /// the checkpoint stay stale until the branch's prefill overwrites them;
+    /// the kernels only read `[0, position)` and `[0, pooledBlocks)`.
+    func restore(_ checkpoint: Checkpoint, position: Int) {
+        precondition(checkpoint.rawKeys.count == layers.count
+                        && checkpoint.pooled.count == layers.count
+                        && checkpoint.pooledBlocks.count == layers.count,
+                     "QSA checkpoint layer count mismatch")
+        func restore(_ slice: QSAStateSlice, into buffer: MTLBuffer) {
+            switch slice {
+            case .exact(let data):
+                if !data.isEmpty {
+                    data.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            memcpy(buffer.contents(), base, raw.count)
+                        }
+                    }
+                }
+            case .int8(let coded):
+                precondition(coded.valueCount * MemoryLayout<Float16>.size
+                                <= buffer.length,
+                             "QSA coded checkpoint overruns its buffer")
+                StateCodec.decode(coded, intoFP16: buffer.contents())
+            }
+        }
+        for i in layers.indices {
+            restore(checkpoint.rawKeys[i], into: layers[i].rawKeys)
+            restore(checkpoint.pooled[i], into: layers[i].pooled)
+            layers[i].pooledBlocks = max(0, min(checkpoint.pooledBlocks[i], maxBlocks))
+            memset(layers[i].cellCount.contents(), 0, layers[i].cellCount.length)
+        }
+    }
 }

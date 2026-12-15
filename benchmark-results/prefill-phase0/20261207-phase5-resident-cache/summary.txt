@@ -1,0 +1,33 @@
+Phase 5 resident expert cache (256 slots) — 2026-12-07
+Qwen4 35B 4-bit, release engine, --expert-cache-slots 256 vs 16,
+F_NOCACHE prefill default on. Interleaved pairs.
+
+8K prefill:
+  external: 16 slots 80.95 / 77.18 s (124.4 GB)  vs
+            256 slots 46.73 / 44.36 s (15.94 GB)  = -42%
+  internal: 16 slots 44.41 / 41.72 s (124.4 GB)  vs
+            256 slots 40.66 / 39.48 s (15.92 GB)  = -7.0%
+  expert misses 75,478 -> 9,673.
+  128 slots: 75.94 s, 123.7 GB -> no cross-chunk hits (thrashes; the
+  per-layer union is ~all 256 experts). It is 256 or nothing.
+
+4K soak decode (512 tokens):
+  16 slots:  29.7 / 30.7 tok/s; io_wall 8.8 ms/step; 241.8 MB/step;
+             73,234 misses
+  256 slots: 32.6 / 33.0 tok/s (+9.7%); io_wall 0.62 ms/step;
+             0.4 MB/step; 128 misses
+
+Memory: ~17 GB on a 35B install (40 layers x 256 x 1.69 MiB); peak RSS
+8.8 GB external / 12.4 GB internal. Not viable for the 125B stride
+(~32 GB) or phones. A short 2.9K prefill pays ~2-3 s of first-touch cost.
+
+App option: offeredExpertCacheSlots offers 256 only on >=32 GiB Macs
+with a <=256-expert family; 64/128 are not offered; the label is
+"256, ~17 GB resident"; default stays 16.
+
+Memguard soak (36 GiB host, 256 slots):
+  8K, max-context 16K: KILLED — swap in use 9,241 MB (limit 2,048)
+  32K, max-context 32K: KILLED — compressor 9.8 GB (limit 6)
+The ~17 GB slot footprint is unsafe on a 36 GiB host at either context
+(the earlier 8K wall wins were measured under that pressure). Gate moved
+from >=32 GiB to >=48 GiB; still owed: a soak on a 48/64 GiB Mac.

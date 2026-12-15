@@ -10,6 +10,9 @@ enum PrefillGroupedRoutedMoEBufferIndex {
     static let downScratch = 8
     static let expertArgumentState = 9
     static let params = 10
+    /// Tiled path only: per-slot `(start, end)` pair ranges within the current
+    /// microbatch. See `PrefillMoEGroupedRoutes.pairRanges(forExpertIDs:)`.
+    static let tilePairRanges = 11
 }
 
 struct PrefillGroupedRoutedMoEStreamedMetadataBuffers {
@@ -242,9 +245,40 @@ public struct PrefillStreamedTileBinding: Sendable, Equatable {
                                            tileIndex: Int,
                                            routes: PrefillMoEGroupedRoutes,
                                            plannedFetch: RoutedExpertFetchPlan? = nil,
-                                           avoidingSlots: Set<Int> = []) async throws
+                                           avoidingSlots: Set<Int> = [],
+                                           noCache: Bool = false,
+                                           ring: Bool = false) async throws
         -> PrefillStreamedTileFetchResult {
         let expertIDs = try expertIDs(forTile: tileIndex, routes: routes)
+        // The cross-layer ring already holds the layer's whole file, so every
+        // tile binds straight out of the segment: no cache plan, no slots, no
+        // read. A fill failure disables the ring for the process and falls
+        // through to the slot path below.
+        if ring && model.ringIsActive {
+            do {
+                if let views = try model.ringExpertViews(layer: layer,
+                                                         experts: expertIDs) {
+                    // Fill the next layer while this layer's tiles compute.
+                    // The first tile starts it; later tiles see the segment
+                    // already claimed and no-op.
+                    if layer + 1 < model.config.numLayers {
+                        try? model.beginRingFill(layer: layer + 1)
+                    }
+                    let binding = try PrefillStreamedTileBinding(
+                        expertIDs: expertIDs, views: views)
+                    return PrefillStreamedTileFetchResult(
+                        expertIDs: expertIDs,
+                        binding: binding,
+                        usedPlannedFetch: false,
+                        plannedHits: 0,
+                        plannedMissIndices: [],
+                        plannedAssignedSlots: [],
+                        plannedMissSlots: [])
+                }
+            } catch {
+                model.disableRing()
+            }
+        }
         let plan = try plannedFetch ?? model.planRoutedExpertsCached(layer: layer,
                                                                      experts: expertIDs,
                                                                      avoidingSlots: avoidingSlots)
@@ -259,14 +293,16 @@ public struct PrefillStreamedTileBinding: Sendable, Equatable {
                 throw PrefillGroupedRoutedMoEError.invalidStreamedTileBinding(
                     "preplanned fetch does not match tile \(tileIndex)")
             }
-            views = try await model.fetchRoutedExperts(plan: plan)
+            views = try await model.fetchRoutedExperts(plan: plan, noCache: noCache)
             usedPlannedFetch = true
             plannedHits = plan.hits
             plannedMissIndices = plan.misses
             plannedAssignedSlots = plan.assignedSlots
             plannedMissSlots = plan.misses.map { plan.assignedSlots[$0] }
         } else {
-            views = try await model.fetchRoutedExperts(layer: layer, experts: expertIDs)
+            views = try await model.fetchRoutedExperts(layer: layer,
+                                                       experts: expertIDs,
+                                                       noCache: noCache)
             usedPlannedFetch = false
             plannedHits = 0
             plannedMissIndices = []
@@ -348,6 +384,9 @@ final class PrefillGroupedRoutedMoE {
     private let batchedPhase1Int3PSO: MTLComputePipelineState
     private let batchedPhase1Int3SiluPSO: MTLComputePipelineState
     private let batchedDownInt3PSO: MTLComputePipelineState
+    /// Phase 3 tiled variants (int4 silu only), behind `FQ_PREFILL_MOE_TILED`.
+    private let tiledPhase1PSO: MTLComputePipelineState
+    private let tiledDownPSO: MTLComputePipelineState
     private let streamedArgEncoder: MTLArgumentEncoder
 
     func makeStreamedArgumentBuffer(device: MTLDevice,
@@ -387,6 +426,11 @@ final class PrefillGroupedRoutedMoE {
             constants: [MetalFunctionConstant(index: 77, value: .bool(true))])
         self.batchedDownInt3PSO = try context.pipeline(
             "prefill_grouped_routed_moe_batched_down_int3")
+        self.tiledPhase1PSO = try context.pipeline(
+            "prefill_grouped_routed_moe_tiled_phase1",
+            constants: [MetalFunctionConstant(index: 77, value: .bool(true))])
+        self.tiledDownPSO = try context.pipeline(
+            "prefill_grouped_routed_moe_tiled_down")
         guard let streamedFn = context.library.makeFunction(name: "prefill_grouped_routed_moe_batched_phase1") else {
             throw MetalError.missingFunction("prefill_grouped_routed_moe_batched_phase1")
         }
@@ -424,12 +468,22 @@ final class PrefillGroupedRoutedMoE {
                                       argumentBuffer: PrefillStreamedTileArgumentBuffer,
                                       binding: PrefillStreamedTileBinding,
                                       params: PrefillGroupedRoutedMoEStreamedParams,
+                                      tilePairRanges: [SIMD2<UInt32>]? = nil,
                                       pairMicrobatchRows: Int = 32,
                                       activation: SharedExpertActivation = .gelu,
                                       expertBits: Int = 4) -> Int {
         guard params.pairCount > 0,
               params.liveExpertCount == UInt32(binding.views.count),
               pairMicrobatchRows > 0 else { return 0 }
+        // Phase 3 tiled kernels, opt-in: one threadgroup per (expert, output
+        // block) with the packed weight tile dequantized once per K-step and
+        // reused across the expert's token rows — bit-identical math, far
+        // fewer redundant weight reads.
+        let useTiled = Self.tiledEnabled
+        if useTiled {
+            precondition(tilePairRanges?.count == binding.views.count,
+                         "the tiled path needs one pair range per bound expert")
+        }
         let phase1PSO: MTLComputePipelineState
         let downPSO: MTLComputePipelineState
         switch (activation, expertBits) {
@@ -446,8 +500,8 @@ final class PrefillGroupedRoutedMoE {
             phase1PSO = batchedPhase1Int3PSO
             downPSO = batchedDownInt3PSO
         case (.silu, _):
-            phase1PSO = batchedPhase1SiluPSO
-            downPSO = batchedDownPSO
+            phase1PSO = useTiled ? tiledPhase1PSO : batchedPhase1SiluPSO
+            downPSO = useTiled ? tiledDownPSO : batchedDownPSO
         case (_, _):
             phase1PSO = batchedPhase1PSO
             downPSO = batchedDownPSO
@@ -458,6 +512,22 @@ final class PrefillGroupedRoutedMoE {
             var p = params
             p.pairStart = params.pairStart + consumed
             p.pairCount = min(UInt32(pairMicrobatchRows), params.pairCount - consumed)
+
+            // The tiled kernels index their slot's pair range directly. Clamp
+            // the tile's global range to this microbatch; a slot with no pairs
+            // in the slice gets (0, 0) and returns immediately.
+            var localRanges: [SIMD2<UInt32>] = []
+            if useTiled, let tilePairRanges {
+                let mbStart = Int(p.pairStart)
+                let mbEnd = mbStart + Int(p.pairCount)
+                localRanges = tilePairRanges.map { range in
+                    let start = max(Int(range.x), mbStart)
+                    let end = min(Int(range.y), mbEnd)
+                    return start < end
+                        ? SIMD2<UInt32>(UInt32(start - mbStart), UInt32(end - mbStart))
+                        : SIMD2<UInt32>(0, 0)
+                }
+            }
 
             if let enc = commandBuffer.makeComputeCommandEncoder() {
                 enc.setComputePipelineState(phase1PSO)
@@ -473,10 +543,24 @@ final class PrefillGroupedRoutedMoE {
                 for view in binding.views {
                     enc.useResource(view.buffer, usage: .read)
                 }
-                enc.dispatchThreads(MTLSize(width: Int(p.routedIntermediate),
-                                            height: Int(p.pairCount),
-                                            depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                if useTiled {
+                    localRanges.withUnsafeBytes { raw in
+                        enc.setBytes(raw.baseAddress!,
+                                     length: raw.count,
+                                     index: PrefillGroupedRoutedMoEBufferIndex.tilePairRanges)
+                    }
+                    let fBlocks = (Int(p.routedIntermediate) + 63) / 64
+                    let mBlocks = (Int(p.pairCount) + 7) / 8
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: fBlocks * Int(p.liveExpertCount) * mBlocks,
+                                height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 8, depth: 1))
+                } else {
+                    enc.dispatchThreads(MTLSize(width: Int(p.routedIntermediate),
+                                                height: Int(p.pairCount),
+                                                depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                }
                 enc.endEncoding()
             }
 
@@ -497,10 +581,24 @@ final class PrefillGroupedRoutedMoE {
                 for view in binding.views {
                     enc.useResource(view.buffer, usage: .read)
                 }
-                enc.dispatchThreads(MTLSize(width: Int(p.d),
-                                            height: Int(p.pairCount),
-                                            depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                if useTiled {
+                    localRanges.withUnsafeBytes { raw in
+                        enc.setBytes(raw.baseAddress!,
+                                     length: raw.count,
+                                     index: PrefillGroupedRoutedMoEBufferIndex.tilePairRanges)
+                    }
+                    let dBlocks = (Int(p.d) + 63) / 64
+                    let mBlocks = (Int(p.pairCount) + 7) / 8
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: dBlocks * Int(p.liveExpertCount) * mBlocks,
+                                height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 8, depth: 1))
+                } else {
+                    enc.dispatchThreads(MTLSize(width: Int(p.d),
+                                                height: Int(p.pairCount),
+                                                depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                }
                 enc.endEncoding()
             }
 
@@ -510,4 +608,10 @@ final class PrefillGroupedRoutedMoE {
         return microbatchCount
     }
 
+
+    /// `FQ_PREFILL_MOE_TILED=1`: route the (silu, int4) grouped MoE stage
+    /// through the Phase 3 tiled kernels instead of the scalar batched ones.
+    /// A/B knob; the tiled math is bit-identical by construction.
+    static let tiledEnabled =
+        ProcessInfo.processInfo.environment["FQ_PREFILL_MOE_TILED"] == "1"
 }

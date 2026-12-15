@@ -99,6 +99,8 @@ import FinchMoE
             (.qwen3_6, .qwen3_6_35B_A3B),
             (.qwen3_6_3bit, .qwen3_6_35B_A3B),
             (.qwen3_6_3bit_vision, .qwen3_6_35B_A3B),
+            (.qwen4_4bit_vision, .qwen4_35B_A3B),
+            (.qwen4_3bit_vision, .qwen4_35B_A3B),
             (.qwen3_6_abliterated, .qwen3_6_35B_A3B),
             (.qwen3_6_abliterated_vision, .qwen3_6_35B_A3B),
             (.qwen3_6_abliterated_3bit, .qwen3_6_35B_A3B),

@@ -1,0 +1,37 @@
+Phase 4 PLE row cache — 4K decode soak A/B (cache off / on, interleaved)
+2026-12-07, Qwen4 35B 4-bit (internal SSD), FinchApp vendored engine.
+
+Protocol: long-synthesis chat prompt (2,951 tok), max-context 4,096,
+512 greedy tokens, one fresh process per run, warmup + 3 measured rounds,
+off/on alternating within each round. FQ_PLE_CACHE_ROWS=0 (off) vs unset
+(on, runtime default 65,536 rows).
+
+Decode wall (s)       off        on
+  round 1            19.19     19.13
+  round 2            18.95     18.65
+  round 3            18.68     18.59
+  mean               18.94     18.79     -0.79%
+  tok/s              27.04     27.25     +0.78%
+
+Decode PLE gather (scope=decode, 511 forwards):
+  ple_wall_ms/step   1.907     1.643     -13.8%
+  ple_bytes/run      654,080   495,280 / 505,520 / 505,520
+  row-request hits   —         24.3% / 22.7% / 22.7% (mean 23.2%)
+  (off reads every row: 8,176 requests x 80 B = 654,080 B)
+
+Prefill (same runs, 2,951-token prompt, chunk 1,024):
+  mean prefill wall  19.63 s   19.28 s   -1.8% (matches the 2.9K leg of the
+                                          prefill A/B)
+
+Identity: 3/3 off runs produced byte-identical output; 2/3 on runs matched
+them exactly, and round 1's on-run diverged at the first generated token
+("solves" vs "targets"). This is the engine's documented long-prefill
+run-to-run nondeterminism, not the cache: a hit returns the same raw bytes
+the pread would (unit test: rowCacheServesRepeatedRows), and the divergence
+is upstream of any gather math. The cache changes prefill timing, which is
+the known input to that nondeterminism.
+
+Reading: the decode path benefits but cannot move much — PLE gather is
+~4-5% of a decode step and 23% of its requests hit, so the cache buys
+~0.3 ms of a ~37 ms step. The win that matters remains long-prompt prefill
+(-11% at 8K, -14% at 32K from the interleaved prefill A/B).

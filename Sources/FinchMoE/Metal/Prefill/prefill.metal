@@ -917,6 +917,223 @@ kernel void prefill_grouped_routed_moe_batched_down_int2(
     route_partials[(pair.token * p.top_k + pair.rank) * p.D + d] = value;
 }
 
+// ============================================================================
+// Phase 3 tiled forms of the grouped routed-MoE stages. One threadgroup per
+// (expert slot, output block) instead of one thread per (pair, f): the packed
+// int4 weight tiles are loaded into threadgroup memory ONCE per 64-wide
+// K-step and reused across the expert's token rows. Every (token, f) runs the
+// exact fma sequence of `prefill_moe_int4_gemv_row_dev` — same bytes, same
+// order — so the tiled output is bit-identical to the scalar batched path.
+//
+// Grid: (F/64, live_experts, ceil(pair_count/8)), threads 64x8 = 512:
+//   lane_f = tid.x  — the output feature within the block
+//   lane_m = tid.y  — the token within the m-block of 8
+// The slot's pair range comes from the host (`pair_ranges`): the pairs are
+// sorted by the experts' physical offsets, not by id, so they cannot be
+// binary-searched. Every thread participates in the cooperative tile load and
+// its barriers; the per-thread `active` flag only gates the dot product and
+// the write. A thread that returned before a barrier would leave its share of
+// the tile unloaded for the threads that stayed.
+// ============================================================================
+[[kernel]]
+void prefill_grouped_routed_moe_tiled_phase1(
+    device const half*                                   hidden               [[buffer(0)]],
+    device const PrefillTokenExpertPairMSL*              sorted_pairs         [[buffer(1)]],
+    device half*                                         gate_up_act_scratch  [[buffer(7)]],
+    device const PrefillStreamedRoutedBlobsMSL&          routed               [[buffer(9)]],
+    constant PrefillGroupedRoutedMoEStreamedParamsMSL&   p                    [[buffer(10)]],
+    constant uint2*                                     pair_ranges          [[buffer(11)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]]
+) {
+    // 3D grid flattened into x (MSL input declarations must be uniformly
+    // scalar or uniformly vector): f_block = gid.x / (experts * m_blocks),
+    // slot = (gid.x / m_blocks) % experts, m_block = gid.x % m_blocks.
+    const uint m_blocks = (p.pair_count + 7u) / 8u;
+    const uint f_block = gid.x / (p.live_expert_count * m_blocks);
+    const uint slot = (gid.x / m_blocks) % p.live_expert_count;
+    const uint m_block = gid.x % m_blocks;
+    if (slot >= p.live_expert_count) return;   // uniform across the threadgroup
+
+    const uint lane_f = tid.x;
+    const uint lane_m = tid.y;
+    const uint linear = tid.y * 64u + tid.x;
+    const uint f = f_block * 64u + lane_f;
+
+    const uint2 range = pair_ranges[slot];
+    const uint start = range.x;
+    const uint end = range.y;
+    const uint count = end > start ? end - start : 0u;
+    const uint m = m_block * 8u + lane_m;
+    const bool active = (f < p.F) && (m < count);
+
+    device const uint8_t* expert = routed.blob[slot];
+    device const uint8_t* gate_W = expert + p.gate_W_off;
+    device const bfloat* gate_s = reinterpret_cast<device const bfloat*>(expert + p.gate_s_off);
+    device const bfloat* gate_b = reinterpret_cast<device const bfloat*>(expert + p.gate_b_off);
+    device const uint8_t* up_W = expert + p.up_W_off;
+    device const bfloat* up_s = reinterpret_cast<device const bfloat*>(expert + p.up_s_off);
+    device const bfloat* up_b = reinterpret_cast<device const bfloat*>(expert + p.up_b_off);
+
+    uint pair_local = 0u;
+    device const half* x = hidden;
+    if (active) {
+        pair_local = start + m;
+        const PrefillTokenExpertPairMSL pair =
+            sorted_pairs[p.pair_start + pair_local];
+        x = hidden + pair.token * p.hidden_stride_elements;
+    }
+
+    // Packed weight tiles: 64 f-rows x 32 bytes per row per K-step, one tile
+    // per projection. Loaded once per step and reused across all 8 tokens.
+    threadgroup uint8_t gate_tile[64u * 32u];
+    threadgroup uint8_t up_tile[64u * 32u];
+
+    const uint groups = p.D / kPrefillGroupSize;
+    const uint row_bytes = p.D / 2u;
+    float gate_acc = 0.0f;
+    float up_acc = 0.0f;
+    for (uint g = 0; g < groups; ++g) {
+        for (uint i = linear; i < 64u * 32u; i += 512u) {
+            const uint row = i / 32u;
+            const uint col = i % 32u;
+            const uint global_f = f_block * 64u + row;
+            const uint src = global_f * row_bytes + g * 32u + col;
+            if (global_f < p.F) {
+                gate_tile[i] = gate_W[src];
+                up_tile[i] = up_W[src];
+            } else {
+                gate_tile[i] = 0u;
+                up_tile[i] = 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active) {
+            const uint f_row = lane_f;
+            const device half* xg = x + g * kPrefillGroupSize;
+            float dot_gate = 0.0f;
+            float dot_up = 0.0f;
+            float sum_x = 0.0f;
+            for (uint k = 0; k < kPrefillGroupSize / 2u; ++k) {
+                const uint8_t pg = gate_tile[f_row * 32u + k];
+                const uint8_t pu = up_tile[f_row * 32u + k];
+                const float x0 = float(xg[2u * k]);
+                const float x1 = float(xg[2u * k + 1u]);
+                dot_gate = fma(float(uint(pg & 0x0Fu)), x0, dot_gate);
+                dot_gate = fma(float(uint(pg >> 4)), x1, dot_gate);
+                dot_up = fma(float(uint(pu & 0x0Fu)), x0, dot_up);
+                dot_up = fma(float(uint(pu >> 4)), x1, dot_up);
+                sum_x += x0 + x1;
+            }
+            gate_acc = fma(float(gate_s[f * groups + g]), dot_gate, gate_acc);
+            gate_acc = fma(float(gate_b[f * groups + g]), sum_x, gate_acc);
+            up_acc = fma(float(up_s[f * groups + g]), dot_up, up_acc);
+            up_acc = fma(float(up_b[f * groups + g]), sum_x, up_acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active) {
+        const uint row_elements = p.pair_count * p.F;
+        const uint index = pair_local * p.F + f;
+        gate_up_act_scratch[index] = half(gate_acc);
+        gate_up_act_scratch[row_elements + index] = half(up_acc);
+        gate_up_act_scratch[2u * row_elements + index] =
+            half(prefill_expert_activation(gate_acc) * up_acc);
+    }
+}
+
+[[kernel]]
+void prefill_grouped_routed_moe_tiled_down(
+    device const PrefillTokenExpertPairMSL*              sorted_pairs         [[buffer(1)]],
+    device half*                                         route_partials       [[buffer(5)]],
+    device const half*                                   gate_up_act_scratch  [[buffer(7)]],
+    device half*                                         down_scratch         [[buffer(8)]],
+    device const PrefillStreamedRoutedBlobsMSL&          routed               [[buffer(9)]],
+    constant PrefillGroupedRoutedMoEStreamedParamsMSL&   p                    [[buffer(10)]],
+    constant uint2*                                     pair_ranges          [[buffer(11)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 tid [[thread_position_in_threadgroup]]
+) {
+    // 3D grid flattened into x (MSL input declarations must be uniformly
+    // scalar or uniformly vector): d_block = gid.x / (experts * m_blocks),
+    // slot = (gid.x / m_blocks) % experts, m_block = gid.x % m_blocks.
+    const uint m_blocks = (p.pair_count + 7u) / 8u;
+    const uint d_block = gid.x / (p.live_expert_count * m_blocks);
+    const uint slot = (gid.x / m_blocks) % p.live_expert_count;
+    const uint m_block = gid.x % m_blocks;
+    if (slot >= p.live_expert_count) return;   // uniform across the threadgroup
+
+    const uint lane_f = tid.x;
+    const uint lane_m = tid.y;
+    const uint linear = tid.y * 64u + tid.x;
+    const uint d = d_block * 64u + lane_f;
+
+    const uint2 range = pair_ranges[slot];
+    const uint start = range.x;
+    const uint end = range.y;
+    const uint count = end > start ? end - start : 0u;
+    const uint m = m_block * 8u + lane_m;
+    const bool active = (d < p.D) && (m < count);
+
+    device const uint8_t* expert = routed.blob[slot];
+    device const uint8_t* down_W = expert + p.down_W_off;
+    device const bfloat* down_s = reinterpret_cast<device const bfloat*>(expert + p.down_s_off);
+    device const bfloat* down_b = reinterpret_cast<device const bfloat*>(expert + p.down_b_off);
+
+    uint pair_local = 0u;
+    device const half* act = gate_up_act_scratch;
+    if (active) {
+        pair_local = start + m;
+        act = gate_up_act_scratch + 2u * p.pair_count * p.F + pair_local * p.F;
+    }
+
+    threadgroup uint8_t down_tile[64u * 32u];
+
+    const uint groups = p.F / kPrefillGroupSize;
+    const uint row_bytes = p.F / 2u;
+    float acc = 0.0f;
+    for (uint g = 0; g < groups; ++g) {
+        for (uint i = linear; i < 64u * 32u; i += 512u) {
+            const uint row = i / 32u;
+            const uint col = i % 32u;
+            const uint global_d = d_block * 64u + row;
+            const uint src = global_d * row_bytes + g * 32u + col;
+            down_tile[i] = global_d < p.D ? down_W[src] : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active) {
+            const uint d_row = lane_f;
+            const device half* ag = act + g * kPrefillGroupSize;
+            float dot_qx = 0.0f;
+            float sum_x = 0.0f;
+            for (uint k = 0; k < kPrefillGroupSize / 2u; ++k) {
+                const uint8_t pw = down_tile[d_row * 32u + k];
+                const float x0 = float(ag[2u * k]);
+                const float x1 = float(ag[2u * k + 1u]);
+                dot_qx = fma(float(uint(pw & 0x0Fu)), x0, dot_qx);
+                dot_qx = fma(float(uint(pw >> 4)), x1, dot_qx);
+                sum_x += x0 + x1;
+            }
+            acc = fma(float(down_s[d * groups + g]), dot_qx, acc);
+            acc = fma(float(down_b[d * groups + g]), sum_x, acc);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active) {
+        const PrefillTokenExpertPairMSL pair =
+            sorted_pairs[p.pair_start + pair_local];
+        const half value = half(acc);
+        down_scratch[pair_local * p.D + d] = value;
+        route_partials[(pair.token * p.top_k + pair.rank) * p.D + d] = value;
+    }
+}
+
 kernel void prefill_dequant_int4_qmm_f16_block(
     device const uint8_t* W      [[buffer(0)]],
     device const bfloat*  scales [[buffer(1)]],

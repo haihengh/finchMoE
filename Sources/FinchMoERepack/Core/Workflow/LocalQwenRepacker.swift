@@ -468,8 +468,20 @@ public final class LocalQwenRepacker {
         ]
         for file in sidecars {
             try Task.checkCancellation()
-            let src = (snapshotDir as NSString).appendingPathComponent(file.name)
-            guard try Posix.entryKind(src) == .regular else {
+            // Recent HF Qwen checkpoints ship a compatibility copy of the
+            // tokenizer under `tokenizer-compat/` while the root keeps the
+            // native `Qwen4Tokenizer` class that swift-transformers does not
+            // understand. Prefer the compatibility copy; fall back to the
+            // root for older 3.6/3.8 snapshots. `config.json` exists only at
+            // the root, so it still lands in tokenizer/config.json.
+            let candidates = [
+                (snapshotDir as NSString)
+                    .appendingPathComponent("tokenizer-compat/\(file.name)"),
+                (snapshotDir as NSString).appendingPathComponent(file.name),
+            ]
+            guard let src = candidates.first(where: {
+                (try? Posix.entryKind($0)) == .regular
+            }) else {
                 if file.required {
                     throw RepackError.missingTensor(name: file.name)
                 }
@@ -505,9 +517,15 @@ public final class LocalQwenRepacker {
         let files = audit.outputFiles.map {
             ($0.relativePath, FinchJSON.FileEntry(size: $0.size, sha256: $0.sha256))
         }
-        let modelID = plan.arch.modelFamily == ArchInfo.qwen38Family
-            ? "local/Qwen3.8-Flash-Next-125B"
-            : "local/Qwen3.6-35B-A3B"
+        let modelID: String
+        switch plan.arch.modelFamily {
+        case ArchInfo.qwen4Family:
+            modelID = "local/Qwen4-35B-A3B"
+        case ArchInfo.qwen38Family:
+            modelID = "local/Qwen3.8-Flash-Next-125B"
+        default:
+            modelID = "local/Qwen3.6-35B-A3B"
+        }
         // PLE n-gram quantization slot: present (int4, the plan's group size)
         // for a qwen3_8 install that has PLE parts, absent otherwise — this
         // is the additive manifest slot Phase 3 defines, and its absence is

@@ -85,6 +85,18 @@ public struct RunnerCounterValues: Equatable, Sendable {
     public var gpuCb1GdnNanos: UInt64
     public var gpuRoutedNanos: UInt64
     public var gpuSamples: UInt64
+    /// Qwen4 prefill-stage buckets (`FQ_QWEN4_BUCKETS=1`): PLE key/value
+    /// projections, PLE gate, PLE conv, the hyper-connection mix, the QSA
+    /// indexer, the QSA sparse attention, and the regions between the named
+    /// buckets (GDN body, attention projections/epilogue). Prefill-only GPU
+    /// wall; zero unless the split flag is set, like the GDN sub-stage split.
+    public var pleKeyValueGpuNanos: UInt64
+    public var pleGateGpuNanos: UInt64
+    public var pleConvGpuNanos: UInt64
+    public var hcMixGpuNanos: UInt64
+    public var qsaIndexerGpuNanos: UInt64
+    public var qsaAttentionGpuNanos: UInt64
+    public var qwen4OtherGpuNanos: UInt64
 
     public init(forwards: UInt64 = 0,
                 cb1Nanos: UInt64 = 0,
@@ -131,7 +143,14 @@ public struct RunnerCounterValues: Equatable, Sendable {
                 gpuCb1FullAttnNanos: UInt64 = 0,
                 gpuCb1GdnNanos: UInt64 = 0,
                 gpuRoutedNanos: UInt64 = 0,
-                gpuSamples: UInt64 = 0) {
+                gpuSamples: UInt64 = 0,
+                pleKeyValueGpuNanos: UInt64 = 0,
+                pleGateGpuNanos: UInt64 = 0,
+                pleConvGpuNanos: UInt64 = 0,
+                hcMixGpuNanos: UInt64 = 0,
+                qsaIndexerGpuNanos: UInt64 = 0,
+                qsaAttentionGpuNanos: UInt64 = 0,
+                qwen4OtherGpuNanos: UInt64 = 0) {
         self.forwards = forwards
         self.cb1Nanos = cb1Nanos
         self.cb1OtherNanos = cb1OtherNanos
@@ -178,6 +197,13 @@ public struct RunnerCounterValues: Equatable, Sendable {
         self.gpuCb1GdnNanos = gpuCb1GdnNanos
         self.gpuRoutedNanos = gpuRoutedNanos
         self.gpuSamples = gpuSamples
+        self.pleKeyValueGpuNanos = pleKeyValueGpuNanos
+        self.pleGateGpuNanos = pleGateGpuNanos
+        self.pleConvGpuNanos = pleConvGpuNanos
+        self.hcMixGpuNanos = hcMixGpuNanos
+        self.qsaIndexerGpuNanos = qsaIndexerGpuNanos
+        self.qsaAttentionGpuNanos = qsaAttentionGpuNanos
+        self.qwen4OtherGpuNanos = qwen4OtherGpuNanos
     }
 
     public static let zero = RunnerCounterValues()
@@ -245,7 +271,14 @@ public struct RunnerCounterValues: Equatable, Sendable {
             gpuCb1FullAttnNanos: d(gpuCb1FullAttnNanos, base.gpuCb1FullAttnNanos),
             gpuCb1GdnNanos: d(gpuCb1GdnNanos, base.gpuCb1GdnNanos),
             gpuRoutedNanos: d(gpuRoutedNanos, base.gpuRoutedNanos),
-            gpuSamples: d(gpuSamples, base.gpuSamples))
+            gpuSamples: d(gpuSamples, base.gpuSamples),
+            pleKeyValueGpuNanos: d(pleKeyValueGpuNanos, base.pleKeyValueGpuNanos),
+            pleGateGpuNanos: d(pleGateGpuNanos, base.pleGateGpuNanos),
+            pleConvGpuNanos: d(pleConvGpuNanos, base.pleConvGpuNanos),
+            hcMixGpuNanos: d(hcMixGpuNanos, base.hcMixGpuNanos),
+            qsaIndexerGpuNanos: d(qsaIndexerGpuNanos, base.qsaIndexerGpuNanos),
+            qsaAttentionGpuNanos: d(qsaAttentionGpuNanos, base.qsaAttentionGpuNanos),
+            qwen4OtherGpuNanos: d(qwen4OtherGpuNanos, base.qwen4OtherGpuNanos))
     }
 }
 
@@ -301,7 +334,14 @@ extension RunnerCounterValues {
                   gpuCb1FullAttnNanos: runner.totalGpuCb1FullAttnNanos,
                   gpuCb1GdnNanos: runner.totalGpuCb1GdnNanos,
                   gpuRoutedNanos: runner.totalGpuRoutedNanos,
-                  gpuSamples: runner.totalGpuSamples)
+                  gpuSamples: runner.totalGpuSamples,
+                  pleKeyValueGpuNanos: runner.totalGpuPleKeyValueNanos,
+                  pleGateGpuNanos: runner.totalGpuPleGateNanos,
+                  pleConvGpuNanos: runner.totalGpuPleConvNanos,
+                  hcMixGpuNanos: runner.totalGpuHcMixNanos,
+                  qsaIndexerGpuNanos: runner.totalGpuQsaIndexerNanos,
+                  qsaAttentionGpuNanos: runner.totalGpuQsaAttentionNanos,
+                  qwen4OtherGpuNanos: runner.totalGpuQwen4OtherNanos)
     }
 }
 

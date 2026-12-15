@@ -8,6 +8,9 @@ package enum FinchFormatV1 {
     package static let gemma4Family = "gemma4"
     package static let qwen36Family = "qwen3_6"
     package static let qwen38Family = "qwen3_8"
+    /// Qwen4-35B-A3B: the Qwen3.8-Flash-Next architecture (hyper-connections,
+    /// QSA indexer, PLE n-gram) at the 3.6 35B dimensions and vocabulary.
+    package static let qwen4Family = "qwen4"
     package static let versionMajor = 1
     /// Optional arch-key groups (Qwen3.6 GDN keys, then Qwen3.8-Flash-Next's
     /// `hyperConnection*`/`indexer*`/`ngram*`/`ple*`) are additive at minor 0

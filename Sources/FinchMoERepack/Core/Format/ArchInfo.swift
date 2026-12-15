@@ -144,17 +144,28 @@ struct ArchInfo: Sendable, Equatable {
     /// can never write a family the runtime does not recognize.
     static let qwen36Family = FinchFormatV1.qwen36Family
     static let qwen38Family = FinchFormatV1.qwen38Family
+    static let qwen4Family = FinchFormatV1.qwen4Family
     static let gemma4Family = FinchFormatV1.gemma4Family
+
+    /// True for the Qwen3.8-Flash-Next / Qwen4-35B-A3B stack (hyper-
+    /// connections, QSA indexer, PLE n-gram). The two layouts differ only in
+    /// their dimensions and PLE row geometry.
+    static func usesQwen4Layout(_ family: String) -> Bool {
+        family == qwen38Family || family == qwen4Family
+    }
 
     static func family(from tc: [String: Any]) -> String {
         let mt = (tc["model_type"] as? String) ?? ""
         if mt.contains("qwen3_5_moe") || mt.contains("qwen3.6") || mt.contains("qwen3_6") {
             return qwen36Family
         }
-        // Qwen3.8-Flash-Next (text config model_type qwen4_exp_text; the root
-        // config of the hybrid checkpoint says qwen4_exp). Must come before
-        // the GDN-field heuristic below — qwen4_exp_text carries
+        // Qwen3.8-Flash-Next (qwen4_exp_text / qwen4_exp) and
+        // Qwen4-35B-A3B (qwen4_moe_text / qwen4_moe). Both must come
+        // before the GDN-field heuristic below: they carry
         // linear_num_key_heads too and would otherwise misclassify as 3.6.
+        if mt.contains("qwen4_moe") {
+            return qwen4Family
+        }
         if mt.contains("qwen4_exp") {
             return qwen38Family
         }
@@ -228,7 +239,7 @@ struct ArchInfo: Sendable, Equatable {
         // exist in the config — it is frozen from the BF16 snapshot tensor
         // shape (census of ngram_embedding.shard_*). M5's repack re-verifies
         // against the live source shape before writing.
-        let is38 = family == Self.qwen38Family
+        let isQwen4Layout = Self.usesQwen4Layout(family)
         let hcCount = optInt("hc_count")
         let hcLowrank = optInt("hc_lowrank")
         let indexerHeads = optInt("indexer_n_heads")
@@ -240,6 +251,28 @@ struct ArchInfo: Sendable, Equatable {
         let headsPerNgram = optInt("heads_per_ngram")
         let ngramParts = optInt("split_ngram_parts")
         let pleConvK = optInt("ple_conv_kernel_size")
+
+        // PLE row geometry is not stored as such: each n-gram head has
+        // `ple_embed_dim / pleHeadCount` columns, and the table is split into
+        // `split_ngram_parts` parts of `ngram_vocab_size_base × pleHeadCount /
+        // split_ngram_parts` rows. Qwen3.8: 2560/16 = 160 cols, 20M×16/128 =
+        // 2.5M rows. Qwen4-35B: 2048/16 = 128 cols, 10M×16/128 = 1.25M rows.
+        let pleHeadCount = (ngramSize ?? 0) > 1
+            ? ((ngramSize! - 1) * (headsPerNgram ?? 0)) : 0
+        let pleEmbedDim = optInt("ple_embed_dim")
+        let ngramBaseVocab = optInt("ngram_vocab_size_base")
+        let derivedRowDim: Int? = {
+            guard pleHeadCount > 0, let pleEmbedDim,
+                  pleEmbedDim % pleHeadCount == 0 else { return nil }
+            return pleEmbedDim / pleHeadCount
+        }()
+        let derivedPartRows: Int? = {
+            guard pleHeadCount > 0, let ngramBaseVocab,
+                  let ngramParts, ngramParts > 0 else { return nil }
+            let rows = ngramBaseVocab * pleHeadCount
+            guard rows % ngramParts == 0 else { return nil }
+            return rows / ngramParts
+        }()
         // ple_layer_ids in the HF config are 1-based (the snapshot census
         // finds the PLE tensors under layers.1 when the config says [2]);
         // the engine indexes layers from 0.
@@ -284,20 +317,28 @@ struct ArchInfo: Sendable, Equatable {
             linearKeyHeadDim: linearKeyDim,
             linearValueHeadDim: linearValDim,
             linearConvKernelDim: linearConvK,
-            hyperConnectionCount: is38 ? hcCount : nil,
-            hyperConnectionLowrank: is38 ? hcLowrank : nil,
-            indexerNumHeads: is38 ? indexerHeads : nil,
-            indexerKVHeads: is38 ? indexerKVHeads : nil,
-            indexerHeadDim: is38 ? indexerHeadDim : nil,
-            indexerBudget: is38 ? indexerBudget : nil,
-            indexerCompressRatio: is38 ? indexerCompress : nil,
-            ngramSize: is38 ? ngramSize : nil,
-            headsPerNgram: is38 ? headsPerNgram : nil,
-            ngramRowDim: is38 ? 160 : nil,
-            ngramPartCount: is38 ? ngramParts : nil,
-            ngramPartRows: is38 ? 2_500_012 : nil,
-            pleLayerIndexes: is38 ? (pleLayers.isEmpty ? [1] : pleLayers) : nil,
-            pleConvKernelSize: is38 ? pleConvK : nil,
-            pleEosTokenId: is38 ? pleEos : nil)
+            hyperConnectionCount: isQwen4Layout ? hcCount : nil,
+            hyperConnectionLowrank: isQwen4Layout ? hcLowrank : nil,
+            indexerNumHeads: isQwen4Layout ? indexerHeads : nil,
+            indexerKVHeads: isQwen4Layout ? indexerKVHeads : nil,
+            indexerHeadDim: isQwen4Layout ? indexerHeadDim : nil,
+            indexerBudget: isQwen4Layout ? indexerBudget : nil,
+            indexerCompressRatio: isQwen4Layout ? indexerCompress : nil,
+            ngramSize: isQwen4Layout ? ngramSize : nil,
+            headsPerNgram: isQwen4Layout ? headsPerNgram : nil,
+            // Fallback only: the planner census-corrects both from the live
+            // shard headers before writing the manifest.
+            ngramRowDim: isQwen4Layout
+                ? (derivedRowDim ?? (family == Self.qwen4Family ? 128 : 160))
+                : nil,
+            ngramPartCount: isQwen4Layout ? ngramParts : nil,
+            ngramPartRows: isQwen4Layout
+                ? (derivedPartRows
+                    ?? (family == Self.qwen4Family ? 1_250_028 : 2_500_012))
+                : nil,
+            pleLayerIndexes: isQwen4Layout
+                ? (pleLayers.isEmpty ? [1] : pleLayers) : nil,
+            pleConvKernelSize: isQwen4Layout ? pleConvK : nil,
+            pleEosTokenId: isQwen4Layout ? pleEos : nil)
     }
 }

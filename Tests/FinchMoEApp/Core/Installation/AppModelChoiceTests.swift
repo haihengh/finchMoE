@@ -77,6 +77,8 @@ import FinchMoE
             (.qwen3_6, "Qwen3.6-35B-A3B-4bit.finch"),
             (.qwen3_6_3bit, "Qwen3.6-35B-A3B-3bit.finch"),
             (.qwen3_6_3bit_vision, "Qwen3.6-35B-A3B-3bit-vision.finch"),
+            (.qwen4_4bit_vision, "Qwen4-35B-A3B-4bit-vision.finch"),
+            (.qwen4_3bit_vision, "Qwen4-35B-A3B-3bit-vision.finch"),
             (.qwen3_6_abliterated, "Qwen3.6-35B-A3B-abliterated-4bit.finch"),
             (.qwen3_6_abliterated_vision,
              "Qwen3.6-35B-A3B-abliterated-4bit-vision.finch"),

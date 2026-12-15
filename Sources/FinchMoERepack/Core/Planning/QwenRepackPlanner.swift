@@ -163,7 +163,7 @@ enum QwenRepackPlanner {
         if source == "lm_head.weight" { return source }
         guard source.hasPrefix("model.language_model.") else { return nil }
         let tail = source.dropFirst("model.language_model.".count)
-        if family == ArchInfo.qwen38Family {
+        if ArchInfo.usesQwen4Layout(family) {
             return "language_model." + tail
         }
         return "language_model.model." + tail
@@ -215,7 +215,7 @@ enum QwenRepackPlanner {
         var plePartsByIndex: [Int: String] = [:]
 
         for (name, _) in registry {
-            if family == ArchInfo.qwen38Family, let partIndex = plePartIndex(in: name) {
+            if ArchInfo.usesQwen4Layout(family), let partIndex = plePartIndex(in: name) {
                 plePartsByIndex[partIndex] = name
                 continue
             }
@@ -260,7 +260,7 @@ enum QwenRepackPlanner {
         // manifest arch must match what was actually written in both cases.
         var planArch = arch
         var plePartPlans: [QwenPLEPartFilePlan] = []
-        if family == ArchInfo.qwen38Family {
+        if ArchInfo.usesQwen4Layout(family) {
             let count = plePartsByIndex.count
             guard count > 0 else {
                 throw RepackError.configurationInvalid(
@@ -455,7 +455,7 @@ enum QwenRepackPlanner {
         // Qwen3.8 PLE hash metadata is int64 — admitted before the BF16-only
         // guard. The 45-bit multipliers and 20M-scale per-head vocab offsets
         // must round-trip byte-exact; no float transform is lossless.
-        if family == ArchInfo.qwen38Family, tensor.dtype == .i64 {
+        if ArchInfo.usesQwen4Layout(family), tensor.dtype == .i64 {
             guard shape.count == 1,
                   source.hasSuffix(".ple_embedding.layer_multipliers")
                     || source.hasSuffix(".ple_embedding.ngram_heads_offsets")
@@ -477,7 +477,7 @@ enum QwenRepackPlanner {
         // indexer/PLE norms are 1-D (generic throw / wrong bake), PLE
         // key/value are 8-bit head projections (generic int4), PLE conv1d is
         // 3-D (generic throw).
-        if family == ArchInfo.qwen38Family {
+        if ArchInfo.usesQwen4Layout(family) {
             if source.hasSuffix(".hc_norm.weight") {
                 // Hyper-connection grouped-RMS gate, per-mixer and the root
                 // mixer (which IS this family's output norm). The family's

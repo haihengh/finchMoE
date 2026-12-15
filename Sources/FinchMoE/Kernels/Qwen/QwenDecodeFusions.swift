@@ -115,7 +115,9 @@ final class QwenDecodeFusions {
 
     /// shared_expert_gate: one-row int4-affine GEMV over `x`, sigmoid, then
     /// `h1[i] *= gate` in place. `weights` is [N/2] nibbles, `scales`/`biases`
-    /// [N/64] BF16; `N % 64 == 0` required.
+    /// [N/64] BF16; `N % 64 == 0` required. `rows` rows batch into one
+    /// dispatch — the grid's x dimension — with `x` and `h1` laid out
+    /// [rows][D] and [rows][D] contiguously; the decode path passes one row.
     func encodeSharedGate(
         commandBuffer: MTLCommandBuffer,
         weights: MTLBuffer, weightsOffset: Int = 0,
@@ -124,7 +126,8 @@ final class QwenDecodeFusions {
         x: MTLBuffer, xOffset: Int = 0,
         h1: MTLBuffer, h1Offset: Int = 0,
         n: UInt32,
-        d: UInt32
+        d: UInt32,
+        rows: UInt32 = 1
     ) {
         precondition(n.isMultiple(of: UInt32(Quantization.groupSize)))
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
@@ -138,7 +141,7 @@ final class QwenDecodeFusions {
         var dVar = d
         enc.setBytes(&nVar, length: MemoryLayout<UInt32>.size, index: 5)
         enc.setBytes(&dVar, length: MemoryLayout<UInt32>.size, index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+        enc.dispatchThreadgroups(MTLSize(width: Int(rows), height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         enc.endEncoding()
     }

@@ -47,6 +47,23 @@ public struct PrefillMoEGroupedRoutes: Equatable, Sendable {
     public var maxLiveExpertsPerTile: Int {
         tiles.map { Int($0.groupCount) }.max() ?? 0
     }
+
+    /// The global `(start, end)` pair ranges of `expertIDs`, in the same order.
+    ///
+    /// `sortedPairs` follows the experts' physical offsets when the caller
+    /// passes `expertSortKeys` — the streamed prefill does, for I/O locality —
+    /// so it is NOT sorted by expert id and cannot be binary-searched. The
+    /// routed-MoE kernels take these ranges instead: one entry per bound slot,
+    /// computed from the groups the grouping already built.
+    public func pairRanges(forExpertIDs expertIDs: [Int]) -> [SIMD2<UInt32>] {
+        var byExpert: [Int: PrefillMoEGroup] = [:]
+        byExpert.reserveCapacity(groups.count)
+        for group in groups { byExpert[Int(group.expert)] = group }
+        return expertIDs.map { id in
+            guard let group = byExpert[id] else { return SIMD2<UInt32>(0, 0) }
+            return SIMD2<UInt32>(group.pairStart, group.pairStart &+ group.pairCount)
+        }
+    }
 }
 
 enum PrefillMoEGroupingError: Error, Equatable, CustomStringConvertible {

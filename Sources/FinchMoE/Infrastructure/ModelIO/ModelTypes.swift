@@ -185,9 +185,18 @@ public struct ArchConfig: Sendable, Equatable {
     public static let gemma4Family = FinchFormatV1.gemma4Family
     public static let qwen3_6Family = FinchFormatV1.qwen36Family
     public static let qwen3_8Family = FinchFormatV1.qwen38Family
+    public static let qwen4Family = FinchFormatV1.qwen4Family
 
     public var isQwen3_6: Bool { modelFamily == Self.qwen3_6Family }
-    public var isQwen3_8: Bool { modelFamily == Self.qwen3_8Family }
+    /// True for the Qwen3.8-Flash-Next architecture and its Qwen4-35B-A3B
+    /// sibling: hyper-connections, the QSA indexer, and the PLE n-gram block.
+    /// Most runtime sites use this as "the Qwen4 stack", not as a literal
+    /// 125B check.
+    public var isQwen3_8: Bool {
+        modelFamily == Self.qwen3_8Family || isQwen4
+    }
+    public var isQwen4: Bool { modelFamily == Self.qwen4Family }
+    public var isGemma4: Bool { modelFamily == Self.gemma4Family }
     /// Qwen hybrid layers (Gated DeltaNet + full-attention) share the
     /// `linear_attn.*` / doubled-q-proj machinery; a site that is GDN-family
     /// rather than 3.6-specific should test this.
@@ -212,6 +221,7 @@ public struct ArchConfig: Sendable, Equatable {
         switch family {
         case Self.qwen3_6Family: return .qwen3_6_35B_A3B
         case Self.qwen3_8Family: return .qwen3_8_flashNext_125B
+        case Self.qwen4Family:   return .qwen4_35B_A3B
         default:                 return .gemma4_26B_A4B
         }
     }
@@ -338,6 +348,58 @@ public struct ArchConfig: Sendable, Equatable {
         pleLayerIndexes: [1],
         pleConvKernelSize: 4,
         pleEosTokenId: 248044
+    )
+
+    /// Qwen4-35B-A3B: the Qwen3.8-Flash-Next stack (QSA, PLE n-gram,
+    /// hyper-connections) at the 3.6 35B geometry. 40 hybrid layers (30 GDN +
+    /// 10 QSA), 256 experts top-8 + shared, hidden 2048, GDN 32 value heads,
+    /// hyper-connection width 4 / low rank 256. PLE parts are 128 × 1,250,028
+    /// rows of 128 columns (128 × 1,250,028 × 128 ≈ 20.5B entries), hosted at
+    /// 0-based layer 1 (config `ple_layer_ids: [2]`).
+    public static let qwen4_35B_A3B = ArchConfig(
+        hiddenSize: 2048,
+        intermediateSize: 512,
+        moeIntermediateSize: 512,
+        numHeads: 16,
+        numKVHeads: 2,
+        numFullKVHeads: 2,
+        headDim: 128,
+        fullHeadDim: 256,
+        vocabSize: 248320,
+        slidingWindow: 0,
+        finalLogitSoftcap: 0.0,
+        ropeTheta: 10_000_000.0,
+        fullRopeTheta: 10_000_000.0,
+        partialRotaryFactor: 0.25,
+        numLayers: 40,
+        numExperts: 256,
+        topKExperts: 8,
+        tieWordEmbeddings: false,
+        attentionKEqV: false,
+        fullAttentionLayerMask: Self.qwenLayerMask(numLayers: 40),
+        hiddenActivation: "silu",
+        modelFamily: "qwen4",
+        attnOutputGate: true,
+        linearNumKeyHeads: 16,
+        linearNumValueHeads: 32,
+        linearKeyHeadDim: 128,
+        linearValueHeadDim: 128,
+        linearConvKernelDim: 4,
+        hyperConnectionCount: 4,
+        hyperConnectionLowrank: 256,
+        indexerNumHeads: 4,
+        indexerKVHeads: 1,
+        indexerHeadDim: 128,
+        indexerBudget: 2048,
+        indexerCompressRatio: 4,
+        ngramSize: 3,
+        headsPerNgram: 8,
+        ngramRowDim: 128,
+        ngramPartCount: 128,
+        ngramPartRows: 1_250_028,
+        pleLayerIndexes: [1],
+        pleConvKernelSize: 4,
+        pleEosTokenId: 248_044
     )
 
     private static func gemma4LayerMask() -> [UInt8] {
