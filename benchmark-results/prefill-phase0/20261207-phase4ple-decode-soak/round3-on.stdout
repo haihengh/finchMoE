@@ -1,0 +1,25 @@
+## Technical Assessment
+
+### The Core Problem
+
+TurboFieldfare solves a memory-capacity problem: running a 26-billion-parameter model (14.3 GB on disk) on machines with only 8 GB of RAM. The model uses a Mixture-of-Experts architecture where only ~3.88B parameters are active per token, but the full weight set must be accessible. The runtime treats RAM as a scarce, fixed budget and treats SSD as effectively unlimited scratch space.
+
+### Resident vs. Streamed Data
+
+The runtime splits the model into two tiers:
+
+**Resident (always in RAM, ~2 GB):** The shared expert weights, the 8-bit router weights, and the FP16 KV cache. These are touched by every token and must stay hot.
+
+**Streamed (on SSD, loaded on demand):** The 16 routed experts per layer. At each transformer layer, the router selects the top-8 expert IDs. The CPU checks a per-layer LFU cache (16 slots). Cache hits avoid I/O; misses trigger bounded parallel `pread` calls into Metal-visible buffers. While those reads complete, Metal simultaneously computes the shared-expert branch, overlapping I/O latency with useful work.
+
+### Why Prefill and Decode Differ
+
+During **prefill**, the runtime processes prompt tokens in chunks of up to 128. A single fetched expert serves all rows in that chunk, amortizing the SSD read cost across many tokens. This makes prefill throughput relatively insensitive to I/O.
+
+During **decode**, each new token is a single row. The router may select a different set of 8 experts, so cache hit rates drop and per-token I/O cost rises. Decode throughput is therefore more sensitive to expert-cache behavior, SSD bandwidth, and whether the OS page cache still holds recently evicted expert data.
+
+### Benchmark Interpretation Caveats
+
+- **Hardware variance is extreme.** An 8 GB M2 Air achieves 5–6 tok/s; a 24 GB M5 Pro reaches 32–36 tok/s. More RAM means a larger OS page cache, which directly improves expert-cache hit rates.
+- **Prompt and generation length matter.** Short prompts with warm caches behave very differently from long-context runs that thrash the 16-slot LFU cache.
+- **Page-cache state is a hidden variable.** A run immediately after a previous identical run benefits from OS-level file caching; a cold run does not. Benchmark numbers are

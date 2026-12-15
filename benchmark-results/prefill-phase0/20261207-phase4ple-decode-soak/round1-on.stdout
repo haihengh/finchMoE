@@ -1,0 +1,17 @@
+## Technical Assessment
+
+### The Core Problem
+
+TurboFieldfare targets a deceptively simple constraint: run a 26-billion-parameter model (Gemma 4 26B-A4B, ~14.3 GB on disk) inside roughly 2 GB of RAM on an 8 GB Apple Silicon Mac. The model is far too large to load entirely, yet the architecture is a mixture-of-experts design where only about 3.88B parameters are active per token. The entire runtime is built around exploiting that sparsity.
+
+### Resident vs. Streamed Data
+
+The runtime splits the model into two tiers. **Resident data** stays in memory permanently: the shared (non-routed) expert weights, the router weights (8-bit), the FP16 KV cache, and whatever Metal buffers are needed for attention. This footprint is approximately 2 GB. **Streamed data** consists of the 16 routed experts per layer. Only the top-8 experts selected by the router are needed for a given token. The rest live on SSD in a custom `.gturbo` directory layout. When the router picks an expert not already in the per-layer 16-slot LFU cache, the CPU issues bounded parallel `pread` calls into Metal-visible buffers to fetch it. This is the central I/O bottleneck.
+
+### Why Prefill and Decode Differ
+
+During **prefill**, the prompt is processed in chunks of up to 128 tokens. A single expert fetch can serve all 128 rows in that chunk, amortizing the SSD read cost across many tokens. The CPU also overlaps the shared-expert Metal computation with expert I/O, hiding some latency. During **decode**, each new token is generated one at a time. The router must run, select experts, and potentially trigger fresh SSD reads for every single token. There is no amortization. This makes decode throughput highly sensitive to cache hit rates and SSD read latency, which is why the M2 manages only 5–6 tok/s while the M5 Pro reaches 32–36 tok/s.
+
+### Benchmark Caveats
+
+Three factors make benchmark numbers fragile. First, **prompt length** changes the prefill/decode ratio dramatically; a short prompt spends most time in decode, a long one in prefill. Second, **page-cache state** matters enormously—if the OS has the needed expert files cached, reads are nearly free; a cold cache or memory pressure forces real SSD I/O
