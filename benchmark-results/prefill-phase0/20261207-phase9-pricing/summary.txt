@@ -1,0 +1,30 @@
+Phase 9 decode-batching pricing — 2026-12-07
+Qwen4 35B 4-bit, release engine build, internal SSD, --counters.
+
+Protocol: long-synthesis chat prompt (2,940 tok) + 512 greedy tokens,
+max-context 4,096. One fresh process. Per-step = decode wall / 511.
+
+Budget (ms/step, one step = 32.3 ms):
+  wait_cpu            18.72   (GPU cb1 12.82 + routed 4.68 = 17.50; slack 1.22)
+  host I/O wall        7.31   (241.8 MB/step => ~7.5 GB/s, drive saturated)
+  CPU encode/commit    2.80   (159.6 command buffers/step)
+  PLE gather           1.23
+  head wall            0.96
+  sum                 31.0-32.3
+
+Context scaling (raw prompts, 512 tokens, same host; ~10% run noise):
+  prompt 103 tok: 15.89 s decode = 31.1 ms/step, wait 18.03
+  prompt 613 tok: 14.29 s = 27.96 ms/step, wait 17.32
+  prompt 2347 tok: 15.17 s = 29.69 ms/step, wait 18.48
+  (the 4K soak cell: 16.50 s = 32.3 ms/step, wait 18.72)
+
+Model: batching N lanes shares the CPU encode + wait slack (~4 ms/step) and
+the expert union. topK 8 over 256 experts => 4-lane union ~30 vs 32 routes
+(6%); the 16-slot cache already dedups within a lane, so bytes/lane move
+0-2%. GDN/attention GPU work (9.4 + 3.4 ms) and PLE/head are linear in lanes.
+Projection: N=4 aggregate ~1.18x (per-lane 32.3 -> ~27.4 ms), N=2 ~1.1x.
+Splash's 22.5 -> 50.1 ms width curve is dense-resident (weight reuse across
+lanes in one GEMM); the streamed union here is nearly linear.
+
+Verdict: NO-GO as scoped (2-3 weeks for ~1.15x server throughput). Revisit
+on a measured cross-lane routing correlation or a resident expert pool.

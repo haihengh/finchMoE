@@ -1,0 +1,23 @@
+Phase 5 ring diagnosis — 2026-12-07
+Qwen4 35B 4-bit, release engine, long-8k prompt, external + internal.
+
+External 8K: wall 80.2-82.5 s; read spans 46.4 s (2.7 GB/s); GPU 37.2 s.
+Internal 8K: wall 46.3 s; read spans 12.8 s (9.7 GB/s); GPU 37.2 s.
+
+Tile scheduler (FQ_TILE_SCHED_DEBUG probe, reverted):
+  prefetch decisions 9,229 of 9,589 tiles; drainOnDepth 0; drainOnEmptySlots 0.
+  The scheduler already issues every tile's read one tile ahead.
+
+Routing density:
+  75,478 expert misses / 360 layer-chunks = ~210 of 256 experts per layer.
+  rows*topK = 8,192 >= 3*experts = 768 at every chunk, so the next layer's
+  "predicted" set is essentially the whole table.
+  Per-layer chain: cb1 (attention + router) -> expert read -> tile compute ->
+  tail; the read depends on the router and gates the tail, so it cannot
+  overlap cb1. Only cross-layer streaming can move it.
+
+Headroom if a ring overlaps the reads with the GPU:
+  external 82.5 -> ~max(46.4, 37.2) + tail ~= 50 s (up to ~1.6x)
+  internal 46.3 -> ~max(12.8, 37.2) + tail ~= 40 s (~1.15x)
+The ring is the remaining 7-10 day build; a router-based prediction adds
+little over "stream the whole next layer" at this routing density.

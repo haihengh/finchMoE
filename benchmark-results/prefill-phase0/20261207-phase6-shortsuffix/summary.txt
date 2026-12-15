@@ -1,0 +1,13 @@
+Phase 6 short-suffix experiment — 2026-12-07 (abandoned)
+Harness: FinchApp PrefixReuseInstallTests/aFollowUpTurnReusesAndMatchesAFullPrefill
+Qwen3.6 35B 4-bit, greedy, 4K context. Turn 2: prompt 515 tok,
+cached prefix 494, suffix 21 tok.
+
+  chunked prefill (default):            0.474 s
+  per-token produce path (FQ_PREFILL_SHORT_SUFFIX=32): 0.975 s
+
+2.06x slower. The chunked path is already the small-chunk path: the Phase 1
+per-request scratch is sized at the actual 21-token chunk, and the Phase 2
+attention-row batch processes all suffix rows in parallel. The decode path
+pays ~32 ms per suffix token on a strict token-to-token chain. Experiment
+reverted (RawCompletion untouched).

@@ -1,0 +1,23 @@
+Phase 5 I/O pricing + prefill F_NOCACHE — 2026-12-07
+Qwen4 35B 4-bit, release engine build, long-8k prompt, prefill only.
+
+8K budget:
+  internal: wall 46.3 s; read spans 12.8 s (124.4 GB @ 9.7 GB/s);
+            GPU cb1+routed 37.2 s
+  external: wall 82.5 s; read spans 46.4 s (2.7 GB/s); GPU 37.2 s
+            -> reads and compute are almost fully serial on external.
+
+Tile depth (external 8K): 1/2/3/7 -> 82.6/82.9/83.1/88.0 s. No effect.
+
+Prefill F_NOCACHE (interleaved):
+  8K internal: warm 46.25 / 46.42 vs bypass 43.76 / 43.91  = -5.2%
+  8K external (earlier drive state): warm 79.4 / 74.6 vs
+            bypass 53.3 / 53.3 = -31% (external drive varies +-15%
+            between sessions)
+  Scoped to prefills >= 2,048 tokens: a 21-token follow-up suffix after a
+  warm 494-token prefix went 0.47 -> 1.65 s when turn 1 bypassed, so short
+  prefills keep the page cache. Decode keeps it too (-12% tok/s to bypass).
+
+Landed in both repos: finchMoE@73c53d5, FinchApp@61affa2.
+Controls: FQ_PREFILL_NOCACHE=0 (cached prefill), FQ_PREFILL_NOCACHE_MIN,
+FINCHMOE_IO_NOCACHE=1 (process-wide force).
