@@ -8,7 +8,11 @@ public struct ServerArguments: Equatable, Sendable {
     public let maxContext: Int
     public let queueLimit: Int
     public let promptCacheMode: ServerPromptCacheMode
+    public let kvCacheMode: KVStorageMode
     public let verify: ModelIntegrityPreference
+    /// Phase 5's cross-layer expert ring. `auto` (the default) turns it on
+    /// when the host has room for its two segments (2× the layer file).
+    public let prefillRing: Bool
 
     public static let usage = """
     usage: FinchMoEServer --model <completed .finch directory> [options]
@@ -21,10 +25,17 @@ public struct ServerArguments: Equatable, Sendable {
       --queue-limit <count>  Maximum queued requests (default 4).
       --prompt-cache-mode <off|single-prefix>
                              Prompt KV reuse mode (default single-prefix).
+      --kv-cache <fp16|int8> KV storage for full-attention layers (default
+                             fp16). Int8 halves KV memory and is wired for the
+                             Qwen 3.6 body only.
       --verify <mode>        Model integrity policy: auto (default) uses
                              verified-install.json when it is present and valid
                              and hashes otherwise; full-sha256 always hashes;
                              trusted-install requires the receipt.
+      --prefill-ring <auto|on|off>
+                             Cross-layer expert ring (default auto: on when
+                             the host has at least 16 GiB. Costs 2× the layer
+                             file; speeds long prefill on external drives).
       --help                 Show this help.
     """
 
@@ -35,7 +46,9 @@ public struct ServerArguments: Equatable, Sendable {
         var maxContext = 16_384
         var queueLimit = 4
         var promptCacheMode: ServerPromptCacheMode = .singlePrefix
+        var kvCacheMode: KVStorageMode = .fp16
         var verify: ModelIntegrityPreference = .automatic
+        var prefillRing: Bool?
         var index = 0
         while index < input.count {
             let flag = input[index]
@@ -75,6 +88,12 @@ public struct ServerArguments: Equatable, Sendable {
                         "--prompt-cache-mode must be off or single-prefix")
                 }
                 promptCacheMode = parsed
+            case "--kv-cache":
+                guard let parsed = KVStorageMode(rawValue: value) else {
+                    throw ServerArgumentError.invalid(
+                        "--kv-cache must be fp16 or int8")
+                }
+                kvCacheMode = parsed
             case "--verify":
                 switch value {
                 case "auto": verify = .automatic
@@ -84,18 +103,33 @@ public struct ServerArguments: Equatable, Sendable {
                     throw ServerArgumentError.invalid(
                         "--verify must be auto, full-sha256 or trusted-install")
                 }
+            case "--prefill-ring":
+                switch value {
+                case "auto": prefillRing = nil
+                case "on": prefillRing = true
+                case "off": prefillRing = false
+                default:
+                    throw ServerArgumentError.invalid(
+                        "--prefill-ring must be auto, on or off")
+                }
             default:
                 throw ServerArgumentError.invalid("unknown flag: \(flag)")
             }
         }
         guard let model else { throw ServerArgumentError.invalid("--model is required") }
+        // `auto` is the device default the app uses: two ring segments cost
+        // 2× the layer file, which is only worth it where the host has room.
+        let resolvedRing = prefillRing
+            ?? (ProcessInfo.processInfo.physicalMemory >= 16 << 30)
         return ServerArguments(model: model,
                                port: port,
                                modelID: modelID,
                                maxContext: maxContext,
                                queueLimit: queueLimit,
                                promptCacheMode: promptCacheMode,
-                               verify: verify)
+                               kvCacheMode: kvCacheMode,
+                               verify: verify,
+                               prefillRing: resolvedRing)
     }
 }
 

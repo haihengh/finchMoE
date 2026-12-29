@@ -28,6 +28,7 @@ import Testing
 
     @Test func cacheChoicesRoundTripThroughTheFile() throws {
         let settings = MacAppSettings(prefillChunkTokens: 1024,
+                                      prefillAuto: true,
                                       expertCachePolicy: .lru,
                                       promptReuseEnabled: false)
         let data = try JSONEncoder().encode(settings)
@@ -93,6 +94,7 @@ import Testing
         // Fields added after this file was written fall back to their
         // shipping defaults rather than resetting anything.
         #expect(settings.prefillChunkTokens == 1024)
+        #expect(!settings.prefillAuto)
         #expect(settings.expertCachePolicy == .lfu)
         #expect(settings.promptReuseEnabled)
         // No migration marker: a file from the single-shot app is moved onto
@@ -270,6 +272,7 @@ import Testing
         model.temperature = 0.6
         model.runtimeOptions.expertCacheSlots = 32
         model.runtimeOptions.prefillEnabled = true
+        model.runtimeOptions.prefillAuto = true
         model.runtimeOptions.modelVerification = .fullSha256
         let beforeGenerate = MacAppSettingsFileStore.loadOrCreate(
             forModelDirectory: modelDirectory)
@@ -283,6 +286,7 @@ import Testing
         #expect(saved.temperature == 0.6)
         #expect(saved.expertCacheSlots == 32)
         #expect(saved.prefillEnabled)
+        #expect(saved.prefillAuto)
         #expect(saved.modelVerification == .fullSha256)
         #expect(saved.newlineShortcut == .shiftReturn)
         #expect(saved.sentPromptBehavior == .clear)

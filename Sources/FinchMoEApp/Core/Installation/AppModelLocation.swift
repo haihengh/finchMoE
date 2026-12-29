@@ -190,11 +190,26 @@ enum AppModelLocation {
     private static func preferredInstallURL(inPackageRoot root: URL,
                                             fileExists: (String) -> Bool) -> URL {
         let models = root.appendingPathComponent("models", isDirectory: true)
-        for name in preferredInstallNames {
-            let candidate = models.appendingPathComponent(name, isDirectory: true)
+        // Each row knows its own destination: Qwen rows live under models/,
+        // Gemma rows under scratch/. Deriving the candidate from `defaultURL`
+        // is what lets the Gemma vision row be found in the same scan.
+        for choice in preferredChoices where choice != .gemma4_vision {
+            let candidate = choice.defaultURL(packageRoot: root)
             if fileExists(candidate.appendingPathComponent("manifest.json").path) {
                 return candidate.standardizedFileURL
             }
+        }
+        let raw = models.appendingPathComponent(rawQwen38InstallName,
+                                                isDirectory: true)
+        if fileExists(raw.appendingPathComponent("manifest.json").path) {
+            return raw.standardizedFileURL
+        }
+        // Gemma's vision row beats the legacy text fallback but never a Qwen
+        // install, including the rowless raw-BF16 3.8 above.
+        let gemmaVision = AppModelChoice.gemma4_vision
+            .defaultURL(packageRoot: root)
+        if fileExists(gemmaVision.appendingPathComponent("manifest.json").path) {
+            return gemmaVision.standardizedFileURL
         }
         return root.appendingPathComponent("scratch/gemma4.finch", isDirectory: true)
             .standardizedFileURL
@@ -206,15 +221,16 @@ enum AppModelLocation {
     /// checkout scan above and the app-owned scan below so the two cannot
     /// disagree about which installed model wins at launch.
     ///
-    /// These are the twenty-one picker rows' install names, in that order. A
-    /// vision row sits immediately before its text sibling: when both
-    /// directories exist, the vision install can do everything the text one
-    /// can, so it wins at launch; a text-only install resolves exactly as
-    /// before.
+    /// These are the picker rows, in that order. A Qwen vision row sits
+    /// immediately before its text sibling: when both directories exist, the
+    /// vision install can do everything the text one can, so it wins at launch.
+    /// Gemma's vision row sits after every Qwen row; its text sibling is the
+    /// legacy `scratch/gemma4.finch` fallback, so a Gemma vision install wins
+    /// over that fallback without displacing a Qwen install.
     private static let preferredChoices: [AppModelChoice] = [
         .qwen3_6_abliterated_vision, .qwen3_6_abliterated,
         .qwen3_6_abliterated_3bit_vision, .qwen3_6_abliterated_3bit,
-        .qwen3_6, .qwen3_6_3bit_vision, .qwen3_6_3bit,
+        .qwen3_6_4bit_vision, .qwen3_6, .qwen3_6_3bit_vision, .qwen3_6_3bit,
         .qwen4_4bit_vision, .qwen4_3bit_vision,
         .qwen3_8_abliterated_vision, .qwen3_8_abliterated,
         .qwen3_8_abliterated_3bit_vision, .qwen3_8_abliterated_3bit,
@@ -222,14 +238,14 @@ enum AppModelLocation {
         .qwen3_8_vision, .qwen3_8,
         .qwen3_8_3bit_vision, .qwen3_8_3bit,
         .qwen3_8_2bit_vision, .qwen3_8_2bit,
+        // Gemma comes last: its vision install is a superset of the legacy
+        // text row, but any Qwen install still wins the launch scan.
+        .gemma4_vision,
     ]
 
     /// Rowless raw-BF16-PLE 3.8 install (162 GiB): the last Qwen entry in the
     /// checkout scan, kept in the app scan for parity. It has no picker row.
     private static let rawQwen38InstallName = "Qwen3.8-Flash-Next-125B.finch"
-
-    private static let preferredInstallNames: [String] =
-        preferredChoices.map(\.installName) + [rawQwen38InstallName]
 
     /// The row a fresh app-owned app starts on. Gemma is no longer the default:
     /// Qwen 3.6 3-bit is the smallest Qwen build the engine ships (about 16 GB
@@ -250,29 +266,22 @@ enum AppModelLocation {
         let modelsRoot = appModelsRootURL(storage: storage,
                                           documentsURL: documentsURL,
                                           applicationSupportURL: applicationSupportURL)
-        for name in preferredInstallNames {
-            let candidate = modelsRoot.appendingPathComponent(name, isDirectory: true)
-            if fileExists(candidate.appendingPathComponent("manifest.json").path) {
-                return candidate.standardizedFileURL
-            }
+        if let installed = installedModelURL(in: modelsRoot, fileExists: fileExists) {
+            return installed
         }
         for legacyModels in legacyModelsRoots(storage: storage,
                                               documentsURL: documentsURL,
                                               applicationSupportURL: applicationSupportURL) {
-            for name in preferredInstallNames {
-                let candidate = legacyModels.appendingPathComponent(name,
-                                                                    isDirectory: true)
-                if fileExists(candidate.appendingPathComponent("manifest.json").path) {
-                    return candidate.standardizedFileURL
-                }
+            if let installed = installedModelURL(in: legacyModels,
+                                                 fileExists: fileExists) {
+                return installed
             }
         }
-        let gemma = appInstallURL(for: .gemma4,
-                                  storage: storage,
-                                  documentsURL: documentsURL,
-                                  applicationSupportURL: applicationSupportURL)
-        if fileExists(gemma.appendingPathComponent("manifest.json").path) {
-            return gemma
+        // The legacy app-owned Gemma target lived one level above Models.
+        let legacyRoot = applicationSupportURL
+            .appendingPathComponent("FinchMoE", isDirectory: true)
+        if let installed = installedModelURL(in: legacyRoot, fileExists: fileExists) {
+            return installed
         }
         // The legacy app-owned Gemma target lived one level above Models.
         let legacyGemma = applicationSupportURL
@@ -288,9 +297,34 @@ enum AppModelLocation {
                              applicationSupportURL: applicationSupportURL)
     }
 
+    /// The first installed model in `root`, in launch-preference order.
+    private static func installedModelURL(in root: URL,
+                                          fileExists: (String) -> Bool) -> URL? {
+        for choice in preferredChoices where choice != .gemma4_vision {
+            let candidate = root.appendingPathComponent(choice.installName,
+                                                        isDirectory: true)
+            if fileExists(candidate.appendingPathComponent("manifest.json").path) {
+                return candidate.standardizedFileURL
+            }
+        }
+        let raw = root.appendingPathComponent(rawQwen38InstallName,
+                                              isDirectory: true)
+        if fileExists(raw.appendingPathComponent("manifest.json").path) {
+            return raw.standardizedFileURL
+        }
+        for choice in [AppModelChoice.gemma4_vision, .gemma4] {
+            let candidate = root.appendingPathComponent(choice.installName,
+                                                        isDirectory: true)
+            if fileExists(candidate.appendingPathComponent("manifest.json").path) {
+                return candidate.standardizedFileURL
+            }
+        }
+        return nil
+    }
+
     /// Directories used by app-owned installs before the shared Finch folder.
     /// They remain valid read-only fallbacks after a migration that could not
-    /// move a directory (for example, one on a different volume).
+    /// move a directory.
     private static func legacyModelsRoots(storage: AppModelStorage,
                                           documentsURL: URL,
                                           applicationSupportURL: URL) -> [URL] {

@@ -13,6 +13,8 @@ public actor FinchMoEHTTPServer {
     private let backend: any ServerInferenceBackend
     private let coordinator: ServerCoordinator
     private let heartbeatInterval: TimeAmount
+    private let toolSchemaFamily: GFTokenizerFamily
+    private let liveMetrics: ServerLiveMetrics
     private let childChannels = ChildChannelRegistry()
     private var channel: Channel?
     private var shutdownTask: Task<Void, any Error>?
@@ -21,12 +23,15 @@ public actor FinchMoEHTTPServer {
                 queueLimit: Int,
                 backend: any ServerInferenceBackend,
                 heartbeatInterval: TimeAmount = .seconds(5),
+                liveMetrics: ServerLiveMetrics = ServerLiveMetrics(),
                 group: MultiThreadedEventLoopGroup = .init(numberOfThreads: 1)) {
         self.group = group
         self.modelID = modelID
         self.backend = backend
         self.coordinator = ServerCoordinator(queueLimit: queueLimit)
         self.heartbeatInterval = heartbeatInterval
+        self.toolSchemaFamily = backend.toolSchemaFamily
+        self.liveMetrics = liveMetrics
     }
 
     public func start(port: Int) async throws -> Channel {
@@ -34,6 +39,8 @@ public actor FinchMoEHTTPServer {
         let backend = self.backend
         let coordinator = self.coordinator
         let heartbeatInterval = self.heartbeatInterval
+        let toolSchemaFamily = self.toolSchemaFamily
+        let liveMetrics = self.liveMetrics
         let childChannels = self.childChannels
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 16)
@@ -49,6 +56,8 @@ public actor FinchMoEHTTPServer {
                         backend: backend,
                         coordinator: coordinator,
                         heartbeatInterval: heartbeatInterval,
+                        toolSchemaFamily: toolSchemaFamily,
+                        liveMetrics: liveMetrics,
                         childChannels: childChannels))
                 }
             }
@@ -117,6 +126,8 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
     private let backend: any ServerInferenceBackend
     private let coordinator: ServerCoordinator
     private let heartbeatInterval: TimeAmount
+    private let toolSchemaFamily: GFTokenizerFamily
+    private let liveMetrics: ServerLiveMetrics
     private let childChannels: ChildChannelRegistry
     private var head: HTTPRequestHead?
     private var body = ByteBuffer()
@@ -127,11 +138,15 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
          backend: any ServerInferenceBackend,
          coordinator: ServerCoordinator,
          heartbeatInterval: TimeAmount,
+         toolSchemaFamily: GFTokenizerFamily,
+         liveMetrics: ServerLiveMetrics,
          childChannels: ChildChannelRegistry) {
         self.modelID = modelID
         self.backend = backend
         self.coordinator = coordinator
         self.heartbeatInterval = heartbeatInterval
+        self.toolSchemaFamily = toolSchemaFamily
+        self.liveMetrics = liveMetrics
         self.childChannels = childChannels
     }
 
@@ -183,6 +198,11 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
                              created: 0,
                              ownedBy: "finchmoe")])
             writeCodable(context, status: .ok, response)
+        case (.GET, "/v1/metrics"):
+            var payload = liveMetrics.snapshotDictionary()
+            payload["object"] = "finch.live_metrics"
+            payload["model"] = modelID
+            writeJSON(context, status: .ok, object: payload)
         case (.POST, "/v1/chat/completions"):
             guard head.headers.first(name: "content-type")?
                 .lowercased().hasPrefix("application/json") == true else {
@@ -208,7 +228,10 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
         do {
             let bytes = body.getBytes(at: body.readerIndex, length: body.readableBytes) ?? []
             let decoded = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data(bytes))
-            let request = try OpenAIRequestValidator.validate(decoded, modelID: modelID)
+            let request = try OpenAIRequestValidator.validate(
+                decoded,
+                modelID: modelID,
+                toolSchemaFamily: toolSchemaFamily)
             let responseID = "chatcmpl-" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
             let created = Int(Date().timeIntervalSince1970)
             let contextBox = SendableContext(context)

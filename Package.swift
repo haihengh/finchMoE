@@ -99,12 +99,30 @@ let package = Package(
             dependencies: ["FinchMoEServerCore"],
             path: "Sources/FinchMoEServer/Command"
         ),
+        .target(
+            name: "FinchCodeHarness",
+            path: "Sources/FinchCodeHarness"
+        ),
+        .target(
+            name: "FinchHarnessRunner",
+            dependencies: ["FinchCodeHarness"],
+            path: "Sources/FinchHarnessRunner"
+        ),
+        .target(
+            name: "FinchHarnessClients",
+            dependencies: ["FinchCodeHarness", "FinchHarnessRunner"],
+            path: "Sources/FinchHarnessClients"
+        ),
         .executableTarget(
             name: "FinchMoEMac",
-            dependencies: ["FinchMoEAppCore", "FinchMoEMacPresentation"],
+            dependencies: ["FinchMoEAppCore", "FinchMoEMacPresentation", "FinchCodeHarness", "FinchHarnessRunner", "FinchHarnessClients"],
             path: "Sources/FinchMoEApp/Mac",
+            exclude: [
+                "Resources/AppStoreIcon-1024.png",
+            ],
             resources: [
                 .copy("Resources/finchmoe-app-icon.png"),
+                .copy("Resources/PrivacyInfo.xcprivacy"),
             ]
         ),
         .target(
@@ -141,6 +159,21 @@ let package = Package(
             name: "FinchMoEAppCoreTests",
             dependencies: ["FinchMoEAppCore", "FinchMoEVision", "FinchMoE", "FinchMoERepackCore", "FinchMoEDecodeProtocol"],
             path: "Tests/FinchMoEApp/Core"
+        ),
+        .testTarget(
+            name: "FinchCodeHarnessTests",
+            dependencies: ["FinchCodeHarness"],
+            path: "Tests/FinchCodeHarness"
+        ),
+        .testTarget(
+            name: "FinchHarnessRunnerTests",
+            dependencies: ["FinchCodeHarness", "FinchHarnessRunner"],
+            path: "Tests/FinchHarnessRunner"
+        ),
+        .testTarget(
+            name: "FinchHarnessClientsTests",
+            dependencies: ["FinchHarnessClients"],
+            path: "Tests/FinchHarnessClients"
         ),
         .testTarget(
             name: "FinchMoEDecodeServiceTests",

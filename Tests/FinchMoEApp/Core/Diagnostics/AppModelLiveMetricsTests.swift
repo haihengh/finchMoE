@@ -7,18 +7,23 @@ import FinchMoE
     @MainActor
     @Test func prefillProgressUpdatesPhaseAndCounts() {
         let model = AppModel()
-        model.apply(.prefillProgress(done: 12, total: 50, cached: 0))
+        model.apply(.prefillProgress(done: 12, total: 50, cached: 0,
+                                     elapsedSeconds: 1.0))
         #expect(model.phase == .prefill)
         #expect(model.livePrefillDone == 12)
         #expect(model.livePrefillTotal == 50)
         #expect(model.livePrefillCached == 0)
+        #expect(model.livePrefillElapsedSeconds == 1.0)
+        #expect(model.livePrefillTokensPerSecond == 12.0)
     }
 
     @MainActor
     @Test func prefillProgressCarriesTheReusedPrefixCount() {
         let model = AppModel()
-        model.apply(.prefillProgress(done: 12, total: 50, cached: 7))
+        model.apply(.prefillProgress(done: 12, total: 50, cached: 7,
+                                     elapsedSeconds: 1.0))
         #expect(model.livePrefillCached == 7)
+        #expect(model.livePrefillTokensPerSecond == 5.0)
     }
 
     @MainActor
@@ -76,6 +81,37 @@ import FinchMoE
         #expect(model.presentation.label == "Processing image")
         #expect(model.presentation.showsActivity)
         #expect(model.livePrefillTotal == 0)
+
+        model.cancel()
+        for _ in 0..<200 where model.isRunning {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
+    /// The Gemma vision row enables the same attachment gate and image phase
+    /// as the Qwen vision rows.
+    @MainActor
+    @Test func gemmaImageTurnStartsInImageProcessing() async throws {
+        let directory = try makeCompleteModelInstall(
+            "gemma-vision-processing-phase",
+            arch: .gemma4_26B_A4B,
+            descriptor: .gemma4_vision)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = MockInferenceClient(tokenDelayNanos: 1_000_000_000)
+        let model = AppModel(modelDirectory: directory, client: client)
+        model.loadState = .ready(modelDirectory: directory, loadSeconds: 1)
+        model.promptText = "what is in this page?"
+        model.addPendingImages([AppPendingImage(
+            data: Data([0xFF, 0xD8, 0xFF]),
+            mediaType: "image/jpeg")])
+        #expect(model.installDescriptor == .gemma4_vision)
+        #expect(model.supportsVision)
+        #expect(model.pendingImages.count == 1)
+
+        model.run()
+
+        #expect(model.phase == .processingImage)
+        #expect(model.presentation.label == "Processing image")
 
         model.cancel()
         for _ in 0..<200 where model.isRunning {

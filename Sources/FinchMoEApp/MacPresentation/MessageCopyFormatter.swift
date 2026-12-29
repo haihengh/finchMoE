@@ -1,3 +1,4 @@
+import FinchMoEAppCore
 import Foundation
 
 /// Turns a rendered answer back into text for the clipboard.
@@ -77,6 +78,18 @@ public enum MessageCopyFormatter {
             return String(text.characters)
         case .code(let code):
             return code
+        case .chart(let raw):
+            if let title = FinchChartSpec.parse(raw)?.title,
+               !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Chart: \(title)"
+            }
+            return "Chart"
+        case .html(let html):
+            return html
+        case .svg(let svg):
+            return svg
+        case .fileEdit(let edit):
+            return "File: \(edit.path)\n\n\(edit.content)"
         case .listItem(let marker, let indent, let text):
             // The marker and the indent are the block's, not the text's, so
             // the sources below reattach them here.

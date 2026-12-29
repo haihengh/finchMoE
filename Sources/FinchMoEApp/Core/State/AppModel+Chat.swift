@@ -121,6 +121,13 @@ extension AppModel {
                             pixelWidth: $0.pixelWidth,
                             pixelHeight: $0.pixelHeight)
         }
+        pendingDocuments = (lastUser.documents ?? []).map {
+            AppPendingDocument(id: $0.id,
+                               name: $0.name,
+                               text: $0.text,
+                               originalCharacterCount: $0.originalCharacterCount,
+                               isTruncated: $0.isTruncated)
+        }
         var session = activeSession
         if session.messages.last?.role == .assistant {
             session.messages.removeLast()
@@ -134,11 +141,126 @@ extension AppModel {
         run()
     }
 
+    /// Asks the model to keep going from the end of the last reply. Unlike
+    /// Regenerate, the partial reply stays in the history; the directive is a
+    /// visible user turn (the chat template needs one), and the session's
+    /// continuation cache resumes from the KV the reply wrote, so only the
+    /// directive is prefilled.
+    public static let continueDirective = "Continue exactly where you left off."
+
+    /// True when there is a finished assistant turn to extend and the model
+    /// is ready. A trailing user turn (typed but not sent) blocks it: the
+    /// directive would land after that question.
+    public var canContinueLastReply: Bool {
+        !isRunning && isModelAvailable && !loadState.isLoading && !hasStaleLoadedRuntime
+            && activeSession.messages.last?.role == .assistant
+    }
+
+    public func continueLastReply() {
+        guard canContinueLastReply else { return }
+        promptText = Self.continueDirective
+        run()
+    }
+
+    /// Replaces a user turn with edited text, drops everything the model said
+    /// after it, and asks again from there. The edited message is re-sent as a
+    /// fresh turn; the ladder's earlier turn point can still resume behind the
+    /// edit whenever the prefix before the change is token-identical.
+    public func resendUserMessage(id: UUID, text: String) {
+        guard !isRunning,
+              let index = activeSession.messages.firstIndex(where: {
+                  $0.id == id && $0.role == .user
+              }) else { return }
+        let edited = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !edited.isEmpty else { return }
+        let message = activeSession.messages[index]
+        let turn = chatTurn(for: message)
+        pendingImages = turn.images.map {
+            AppPendingImage(id: $0.id,
+                            data: $0.data,
+                            mediaType: $0.mediaType,
+                            pixelWidth: $0.pixelWidth,
+                            pixelHeight: $0.pixelHeight)
+        }
+        pendingDocuments = (message.documents ?? []).map {
+            AppPendingDocument(id: $0.id,
+                               name: $0.name,
+                               text: $0.text,
+                               originalCharacterCount: $0.originalCharacterCount,
+                               isTruncated: $0.isTruncated)
+        }
+        var session = activeSession
+        session.messages.removeSubrange(index...)
+        replaceActiveSession(session)
+        deleteAttachments(for: message)
+        promptText = edited
+        run()
+    }
+
+    /// Replaces the last reply with edited text and asks the model to keep
+    /// going from it. The edited text cannot be vouched for by the
+    /// continuation cache (decode did not write it), so the turn-boundary
+    /// point re-prefills the edited reply before the directive. Editing a
+    /// reply down to nothing is Regenerate by another name.
+    public func resumeFromEditedReply(id: UUID, text: String) {
+        guard canContinueLastReply,
+              let last = activeSession.messages.last,
+              last.id == id, last.role == .assistant else { return }
+        var session = activeSession
+        session.messages[session.messages.count - 1].text = text
+        replaceActiveSession(session)
+        promptText = Self.continueDirective
+        run()
+    }
+
+    /// Replaces the last reply from one of its captured reply pages: the
+    /// conversation up to the page is kept, the text after it is dropped, and
+    /// the model decodes a new tail without prefilling anything. The pages
+    /// come from the session's own decode, so they are only offered while the
+    /// session still holds the KV that backs them.
+    public var canRegenerateFromReplyPage: Bool {
+        !isRunning && isModelAvailable && !loadState.isLoading && !hasStaleLoadedRuntime
+            && promptReuseEnabled
+            // A greedy turn runs the fused head, which never writes the logits
+            // row a page resumes from.
+            && temperature > 0
+            && activeSession.messages.last?.role == .assistant
+            && !availableReplyPages.isEmpty
+    }
+
+    public func regenerateLastReply(fromPage page: AppReplyPage) {
+        guard canRegenerateFromReplyPage,
+              let last = activeSession.messages.last,
+              last.role == .assistant,
+              page.textLength <= last.text.count else { return }
+        let prefix = String(last.text.prefix(page.textLength))
+        guard !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        pendingReplyFork = ReplyFork(position: page.position,
+                                     prefixText: prefix)
+        run()
+    }
+
+    /// Truncates the last reply to the fork's prefix and turns its bubble into
+    /// the streaming target; no user turn is appended.
+    func beginReplyFork(prefixText: String) {
+        var session = activeSession
+        guard let index = session.messages.indices.last,
+              session.messages[index].role == .assistant else { return }
+        session.messages[index].text = prefixText
+        session.messages[index].isComplete = false
+        streamingAssistantMessageID = session.messages[index].id
+        session.updatedAt = Date()
+        replaceActiveSession(session, moveToFront: true)
+    }
+
     // MARK: - Turns
 
     /// Records the user's question and the assistant bubble that the running
     /// generation will fill in.
-    func beginChatExchange(prompt: String, images: [AppImageAttachment] = []) {
+    func beginChatExchange(prompt: String,
+                           images: [AppImageAttachment] = [],
+                           documents: [AppPendingDocument] = []) {
         var session = activeSession
         let now = Date()
         let userID = UUID()
@@ -161,11 +283,13 @@ extension AppModel {
                 }
             }
         }
-        session.append(ChatMessage(id: userID,
-                                   role: .user,
-                                   text: prompt,
-                                   createdAt: now,
-                                   attachments: stored.isEmpty ? nil : stored))
+        session.append(ChatMessage(
+            id: userID,
+            role: .user,
+            text: prompt,
+            createdAt: now,
+            attachments: stored.isEmpty ? nil : stored,
+            documents: documents.isEmpty ? nil : documents.map(\.attachment)))
         let reply = ChatMessage(
             role: .assistant,
             text: "",
@@ -188,7 +312,11 @@ extension AppModel {
                                       pixelWidth: attachment.pixelWidth,
                                       pixelHeight: attachment.pixelHeight)
         }
-        return AppChatTurn(role: message.role, text: message.text, images: images)
+        return AppChatTurn(
+            role: message.role,
+            text: AppDocumentPrompt.compose(prompt: message.text,
+                                              documents: message.documents ?? []),
+            images: images)
     }
 
     /// Removes every persisted image belonging to one message (and the

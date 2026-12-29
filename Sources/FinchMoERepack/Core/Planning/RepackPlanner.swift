@@ -249,10 +249,17 @@ enum RepackPlanner {
                           excludedMultimodalTensorNames: excludedMultimodalNames)
     }
 
-    private static func isMultimodalTensorName(_ name: String) -> Bool {
-        name.hasPrefix("vision_tower.") ||
-            name.hasPrefix("embed_vision.") ||
-            name.hasPrefix("audio_tower.")
+    /// Prefixes the text layout never carries. Shared with the remote vision
+    /// payload plan so the text exclusion and the vision inclusion cannot
+    /// disagree about which tensors are multimodal.
+    static let multimodalTensorPrefixes = [
+        "vision_tower.",
+        "embed_vision.",
+        "audio_tower.",
+    ]
+
+    static func isMultimodalTensorName(_ name: String) -> Bool {
+        multimodalTensorPrefixes.contains { name.hasPrefix($0) }
     }
 
     // MARK: - Resident planning

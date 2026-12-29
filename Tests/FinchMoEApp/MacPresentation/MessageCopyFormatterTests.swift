@@ -121,6 +121,22 @@ import Testing
         """)
     }
 
+    @Test func htmlAndProposedFilesCopyAsTheirSource() {
+        let document = MarkdownDocument.parse("""
+        ```html
+        <h1>Hello</h1>
+        ```
+        ```finch-file path=index.html
+        <h1>Hi</h1>
+        ```
+        """)
+
+        let text = MessageCopyFormatter.plainText(of: document)
+        #expect(text.contains("<h1>Hello</h1>"))
+        #expect(text.contains("File: index.html"))
+        #expect(text.contains("<h1>Hi</h1>"))
+    }
+
     @Test func anAnswerWithNoCodeHasNoCodeBlocks() throws {
         let document = MarkdownDocument.parse("Just a sentence.")
         #expect(MessageCopyFormatter.codeBlocks(of: document).isEmpty)

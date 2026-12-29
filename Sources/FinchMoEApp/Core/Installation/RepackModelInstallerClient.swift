@@ -36,7 +36,8 @@ public final class RepackModelInstallerClient: AppModelInstallerClient, Sendable
                 requireKnownSource: true,
                 minFreeReserveBytes: descriptor.reserveBytes,
                 overwrite: true,
-                resume: resume)
+                resume: resume,
+                includeVision: descriptor.requiresVision)
             let result = try await RemoteStreamingRepacker(options: options).run(progress: progress)
             return URL(fileURLWithPath: result.outputDir).standardizedFileURL
         }

@@ -195,6 +195,86 @@ struct ServerPromptCacheTests {
         #expect(cache.entry == nil)
     }
 
+    @Test func toolCallEndedByTerminalTokenContinuesAfterProse() async throws {
+        let tokenizer = try await GFTokenizer.load()
+        let initial = try validatedFixture("opencode-1.15.11-initial.json")
+        let continuation = try validatedFixture("opencode-1.15.11-tool-result.json")
+        let assistant = continuation.messages[initial.messages.count]
+        let prose = "准备写入。"
+        let assistantWithProse = GFTokenizer.Message(
+            role: .assistant,
+            content: prose,
+            toolCalls: assistant.toolCalls)
+
+        let initialPrompt = try tokenizer.encodeToolChat(
+            messages: initial.messages,
+            tools: initial.tools)
+        let prefix = try tokenizer.encodeToolChat(
+            messages: initial.messages + [assistantWithProse],
+            tools: initial.tools)
+        let callStart = try #require(prefix.lastIndex(of: tokenizer.toolCallStartID))
+        let callEnd = try #require(prefix.lastIndex(of: tokenizer.toolCallEndID))
+        var generatedCall = Array(prefix[callStart...callEnd])
+        // Force the token-prefix path to miss so the assertion exercises the
+        // message-level continuation (the case that failed in production).
+        if !generatedCall.isEmpty {
+            generatedCall[generatedCall.count / 2] = tokenizer.endOfTurnID
+        }
+        let kvBacked = initialPrompt + generatedCall
+        let historicalCall = try #require(assistant.toolCalls.first)
+        let parsedCall = ParsedToolCall(
+            id: historicalCall.id,
+            name: historicalCall.name,
+            arguments: historicalCall.arguments,
+            argumentsJSON: try historicalCall.arguments.encoded())
+
+        var messages = continuation.messages
+        messages[initial.messages.count] = assistantWithProse
+        let withProse = ValidatedChatRequest(
+            messages: messages,
+            tools: continuation.tools,
+            stream: false,
+            includeUsage: false,
+            generationConfig: GenerationConfig(maxNewTokens: 16, temperature: 0),
+            maximumCompletionTokens: 16)
+        let rendered = try tokenizer.encodeToolChat(
+            messages: withProse.messages,
+            tools: withProse.tools)
+        let bridge = try tokenizer.encodeToolResultContinuation(
+            cachedMessages: initial.messages,
+            assistant: assistantWithProse,
+            incomingMessages: withProse.messages,
+            tools: withProse.tools)
+        #expect(bridge.first == tokenizer.toolResponseID)
+
+        for (reason, boundary) in [(StopReason.endOfTurn, tokenizer.endOfTurnID),
+                                   (StopReason.eos, tokenizer.eosID)] {
+            var cache = ServerPromptCache()
+            cache.publish(
+                domain: domain,
+                request: initial,
+                content: prose,
+                calls: [parsedCall],
+                result: rawResult(
+                    prompt: initialPrompt,
+                    kvBacked: kvBacked,
+                    boundary: boundary,
+                    reason: reason))
+
+            let match = cache.match(
+                domain: domain,
+                request: withProse,
+                renderedPromptIDs: rendered,
+                tokenizer: tokenizer)
+            guard case .hit(let effective, let cached) = match else {
+                Issue.record("expected terminal-token tool continuation hit for \(reason)")
+                continue
+            }
+            #expect(cached == kvBacked.count)
+            #expect(effective == kvBacked + bridge)
+        }
+    }
+
     private func request(
         messages: [GFTokenizer.Message],
         tools: [GFTokenizer.FunctionDefinition] = []

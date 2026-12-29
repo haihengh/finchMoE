@@ -35,13 +35,13 @@ enum VisionPayloadWriter {
         return nil
     }
 
-    struct Placement {
+    struct Placement: Sendable {
         let tensor: SourceTensor
         /// Offset relative to the safetensors payload, not the file.
         let payloadOffset: UInt64
     }
 
-    struct Payload {
+    struct Payload: Sendable {
         let placements: [Placement]
         let header: Data
         let fileBytes: UInt64
@@ -60,8 +60,15 @@ enum VisionPayloadWriter {
         guard !byName.isEmpty else {
             throw RepackError.missingTensor(name: "\(tensorPrefix)*")
         }
+        return try makePayload(tensors: Array(byName.values))
+    }
 
-        let tensors = byName.values.sorted { $0.name < $1.name }
+    /// Generic form used by the remote Gemma path: the caller decides which
+    /// source tensors belong in the payload. The header, alignment, and byte
+    /// accounting are shared with the local Qwen writer so the two install
+    /// routes cannot produce different containers.
+    static func makePayload(tensors unsorted: [SourceTensor]) throws -> Payload {
+        let tensors = unsorted.sorted { $0.name < $1.name }
         var placements: [Placement] = []
         placements.reserveCapacity(tensors.count)
         var payloadOffset: UInt64 = 0

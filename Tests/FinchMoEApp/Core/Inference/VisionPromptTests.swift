@@ -10,6 +10,21 @@ import Testing
 /// advances the timeline by the merged grid width, not by its placeholder
 /// count, and each image token carries its own (t, h, w) triple.
 @Suite struct VisionPromptBuilderTests {
+    /// Gemma's processor expands `<|image|>` into boi + N pads + eoi. The
+    /// builder inserts the already-expanded run, and the family's marker
+    /// spellings are reserved so user text cannot forge one.
+    @Test func gemmaMarkersUseTheReferenceProtocol() {
+        let markers = AppVisionPromptBuilder.markerString(
+            tokenCounts: [2, 3], style: .gemma)
+        #expect(markers
+            == "<|image><|image|><|image|><image|>"
+                + "<|image><|image|><|image|><|image|><image|>")
+        #expect(AppVisionPromptStyle.gemma.reservedMarkers
+            == ["<|image>", "<|image|>", "<image|>"])
+        #expect(AppVisionPromptStyle.qwen.reservedMarkers
+            == ["<|image_pad|>", "<|vision_start|>", "<|vision_end|>"])
+    }
+
 
     private static var modelPath: String {
         ProcessInfo.processInfo.environment["FINCH_VISION_MODEL"]
@@ -19,6 +34,53 @@ import Testing
 
     private static var modelExists: Bool {
         FileManager.default.fileExists(atPath: modelPath + "/manifest.json")
+    }
+
+    /// The pinned Gemma tokenizer sidecars. The payload-only vision fixture
+    /// carries them so the marker protocol can be checked without a 15 GB
+    /// install.
+    private static var gemmaTokenizerPath: String {
+        ProcessInfo.processInfo.environment["FINCH_GEMMA4_VISION_TOKENIZER"]
+            ?? "/tmp/gemma4-vision-fixture/tokenizer"
+    }
+
+    private static var gemmaTokenizerExists: Bool {
+        FileManager.default.fileExists(
+            atPath: gemmaTokenizerPath + "/tokenizer.json")
+    }
+
+    /// The app builds the Gemma prompt with the already-expanded image run.
+    /// This pins the three special-token ids and the run shape against the
+    /// real checkpoint tokenizer; a drift here would make every image turn
+    /// fail the run-count check, not just degrade.
+    @Test(.enabled(if: gemmaTokenizerExists))
+    func gemmaTokenizerEncodesTheExpandedImageRun() async throws {
+        let tokenizer = try await GFTokenizer.load(
+            from: URL(fileURLWithPath: Self.gemmaTokenizerPath))
+        #expect(tokenizer.family == .gemma4)
+        #expect(tokenizer.encode("<|image>", addBOS: false) == [255_999])
+        #expect(tokenizer.encode("<|image|>", addBOS: false) == [258_880])
+        #expect(tokenizer.encode("<image|>", addBOS: false) == [258_882])
+
+        let markers = AppVisionPromptBuilder.markerString(
+            tokenCounts: [4], style: .gemma)
+        #expect(tokenizer.encode(markers, addBOS: false)
+            == [255_999, 258_880, 258_880, 258_880, 258_880, 258_882])
+
+        let attachment = AppImageAttachment(mediaType: "image/jpeg",
+                                            data: Data([0x01]))
+        let messages = AppVisionPromptBuilder.messages(
+            history: [], prompt: "Describe.", images: [attachment],
+            tokenCounts: [attachment.id: 4], style: .gemma)
+        let rendered = try tokenizer.applyChatTemplate(messages)
+        let promptIDs = tokenizer.encode(rendered, addBOS: false)
+        let runs = AppVisionPromptBuilder.imageRuns(
+            in: promptIDs, tokenID: 258_880)
+        #expect(runs.count == 1)
+        let run = try #require(runs.first)
+        #expect(run.count == 4)
+        #expect(promptIDs[run.lowerBound - 1] == 255_999)
+        #expect(promptIDs[run.upperBound] == 258_882)
     }
 
     @Test(.enabled(if: modelExists))

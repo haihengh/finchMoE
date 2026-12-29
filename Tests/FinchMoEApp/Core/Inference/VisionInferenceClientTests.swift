@@ -55,7 +55,7 @@ import Testing
         var prefillTotal: Int?
         for try await event in client.generate(request) {
             switch event {
-            case .prefillProgress(_, let total, _):
+            case .prefillProgress(_, let total, _, _):
                 prefillTotal = total
             case .token(let token):
                 answer += token.textDelta
@@ -118,7 +118,7 @@ import Testing
         var prefillTotal: Int?
         for try await event in client.generate(request) {
             switch event {
-            case .prefillProgress(_, let total, _):
+            case .prefillProgress(_, let total, _, _):
                 prefillTotal = total
             case .token(let token):
                 answer += token.textDelta

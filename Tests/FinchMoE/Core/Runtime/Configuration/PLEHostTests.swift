@@ -81,13 +81,15 @@ import FinchMoEValidationSupport
     }
 
     private static func makeHost(config: ArchConfig? = nil,
-                                 quantizationSimulation: Int? = nil) -> PLEHost {
+                                 quantizationSimulation: Int? = nil,
+                                 rowCacheRows: Int? = nil) -> PLEHost {
         let c = toyConstants()
         guard let host = PLEHost(config: config ?? toyConfig(),
                                  multipliers: c.multipliers,
                                  headOffsets: c.offsets,
                                  headVocabSizes: c.vocabs,
-                                 quantizationSimulation: quantizationSimulation) else {
+                                 quantizationSimulation: quantizationSimulation,
+                                 rowCacheRows: rowCacheRows) else {
             preconditionFailure("toy config must build a PLE host")
         }
         return host
@@ -251,6 +253,49 @@ import FinchMoEValidationSupport
             let name = String(format: "shard_%03d.bin", part)
             try bytes.write(to: directory.appendingPathComponent(name))
         }
+    }
+
+    /// Phase 4: a repeated gather is served from the resident row cache, so
+    /// the second pass reads no disk bytes and produces the same vector. The
+    /// capacity is the host's runtime-config figure, not the env default.
+    @Test("the row cache serves a repeated gather from RAM")
+    func rowCacheServesRepeatedRows() throws {
+        // The env knob is the A/B override and wins over the runtime value;
+        // with it set this run cannot exercise the host's own capacity.
+        guard ProcessInfo.processInfo.environment["FQ_PLE_CACHE_ROWS"] == nil else {
+            return
+        }
+        let rowDim = 4, partCount = 2, partRows = 8
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("plehost-cache-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Self.writeToyTable(rowDim: rowDim, partCount: partCount,
+                               partRows: partRows, in: dir)
+
+        let config = Self.toyConfig(rowDim: rowDim, partCount: partCount,
+                                    partRows: partRows)
+        let host = Self.makeHost(config: config,
+                                 rowCacheRows: partCount * partRows)
+        host.record(position: 0, token: 3)
+
+        func gather() throws -> [Float16] {
+            try host.gather(atPosition: 0) { part in
+                let fd = Darwin.open(dir.appendingPathComponent(
+                    String(format: "shard_%03d.bin", part)).path, O_RDONLY)
+                guard fd >= 0 else { throw CocoaError(.fileNoSuchFile) }
+                defer { close(fd) }
+                return try PLEPartStreamer(partIndex: part, rows: partRows,
+                                           columns: rowDim, fileDescriptor: fd)
+            }
+        }
+
+        let first = try gather()
+        let bytesAfterFirst = host.totalRowBytesRead
+        let second = try gather()
+        #expect(second == first)
+        #expect(host.totalRowBytesRead == bytesAfterFirst,
+                "the cached gather must not read rows off disk")
     }
 
     @Test("the gather decodes int4-affine PLE rows (quantized part layout)")

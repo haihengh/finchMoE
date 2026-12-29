@@ -489,6 +489,27 @@ struct ServerArgumentTests {
         #expect(arguments.queueLimit == 4)
         #expect(arguments.promptCacheMode == .singlePrefix)
         #expect(arguments.verify == .automatic)
+        #expect(arguments.prefillRing
+                == (ProcessInfo.processInfo.physicalMemory >= 16 << 30))
+    }
+
+    /// The ring's default is `auto` (host memory); explicit values must win,
+    /// and a typo must fail the boot rather than silently pick a mode.
+    @Test func prefillRingParses() throws {
+        #expect(try ServerArguments.parse([
+            "--model", "model.finch", "--prefill-ring", "on",
+        ]).prefillRing)
+        #expect(try !ServerArguments.parse([
+            "--model", "model.finch", "--prefill-ring", "off",
+        ]).prefillRing)
+        #expect(try ServerArguments.parse([
+            "--model", "model.finch", "--prefill-ring", "auto",
+        ]).prefillRing == (ProcessInfo.processInfo.physicalMemory >= 16 << 30))
+        #expect(throws: ServerArgumentError.self) {
+            try ServerArguments.parse([
+                "--model", "model.finch", "--prefill-ring", "sometimes",
+            ])
+        }
     }
 
     /// `--verify` is the flag that decides whether a boot pays the full SHA-256
@@ -539,5 +560,33 @@ struct ServerArgumentTests {
                 "--prompt-cache-mode", "many",
             ])
         }
+    }
+}
+
+/// The Phase 7 head point's safety rule: a head is usable only when its
+/// tokens are a strict prefix of the full prompt and it clears the floor.
+/// The template can reorder (tools, system notes), and a head that is not a
+/// prefix would resume from state that never existed.
+@Suite("Server head state")
+struct ServerHeadStateTests {
+    @Test func theHeadMustBeAStrictTokenPrefix() {
+        let head = (0..<256).map(Int32.init)
+        let prompt = head + [9, 9, 9]
+        #expect(ServerModelSession.sharedHeadPrefix(promptIDs: prompt,
+                                                    headIDs: head) == 256)
+
+        var diverging = head
+        diverging[10] = 99
+        #expect(ServerModelSession.sharedHeadPrefix(promptIDs: prompt,
+                                                    headIDs: diverging) == nil,
+                "a head that is not a token prefix must be refused")
+
+        #expect(ServerModelSession.sharedHeadPrefix(
+                    promptIDs: prompt, headIDs: Array(head.prefix(255))) == nil,
+                "a head below the 256-token floor is not worth a point")
+
+        #expect(ServerModelSession.sharedHeadPrefix(promptIDs: head,
+                                                    headIDs: head) == nil,
+                "a full-length head leaves nothing to prefill")
     }
 }

@@ -5,23 +5,13 @@ import FinchMoEDecodeProtocol
 
 @main enum FinchMoEDecodeServiceMain {
     static func main() async {
-        let socketPath = argument(after: "--socket")
-        let launchLabel = argument(after: "--launch-label")
-        let handles: (input: FileHandle, output: FileHandle)
-        do {
-            handles = if let socketPath {
-                try DecodeUnixSocket.listenAndAccept(path: socketPath)
-            } else {
-                (.standardInput, .standardOutput)
-            }
-        } catch {
-            FileHandle.standardError.write(Data("Decode service transport failed: \(error)\n".utf8))
-            Foundation.exit(1)
-        }
-        defer {
-            if let socketPath { unlink(socketPath) }
-            if let launchLabel { retireLaunchJob(launchLabel) }
-        }
+        // The app talks to this helper over its stdin/stdout pipes (see
+        // DecodeServiceInferenceClient). It is spawned as a direct child
+        // process, which is what lets it inherit the app's App Sandbox for
+        // the Mac App Store build; the earlier launchctl + Unix-socket
+        // transport could not run inside the sandbox.
+        let handles: (input: FileHandle, output: FileHandle) =
+            (.standardInput, .standardOutput)
 
         let client = RealInferenceClient()
         let commands = DecodeCommandQueue()
@@ -203,21 +193,5 @@ import FinchMoEDecodeProtocol
             kvCacheMode: kvCacheMode)
         try resolved.validate()
         return resolved
-    }
-
-    private static func argument(after name: String) -> String? {
-        let arguments = CommandLine.arguments
-        guard let index = arguments.firstIndex(of: name),
-              arguments.indices.contains(index + 1) else { return nil }
-        return arguments[index + 1]
-    }
-
-    private static func retireLaunchJob(_ label: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["bootout", "gui/\(getuid())/\(label)"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try? process.run()
     }
 }

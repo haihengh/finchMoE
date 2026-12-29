@@ -1,3 +1,4 @@
+import FinchMoEAppCore
 import Foundation
 
 /// The pass an answer makes before the markdown parser sees it, and the one
@@ -375,6 +376,14 @@ public struct MarkdownDocument: Equatable, Sendable {
         case paragraph(AttributedString)
         case heading(level: Int, text: AttributedString)
         case code(String)
+        /// A raw `finch-chart` JSON body, as supplied by the model.
+        case chart(String)
+        /// An HTML fence the model wrote, rendered as a preview.
+        case html(String)
+        /// A standalone SVG fence, rendered through the HTML preview wrapper.
+        case svg(String)
+        /// A complete file the model proposed in a `finch-file` fence.
+        case fileEdit(FinchFileEdit)
         case quote(AttributedString)
         case listItem(marker: String, indent: Int, text: AttributedString)
         case thematicBreak
@@ -404,6 +413,32 @@ public struct MarkdownDocument: Equatable, Sendable {
 
         var output: [Block] = []
         var usedRawFallback = false
+        for piece in specialPieces(of: source) {
+            switch piece {
+            case .chart(let spec):
+                output.append(.chart(spec))
+            case .html(let html):
+                output.append(.html(html))
+            case .svg(let svg):
+                output.append(.svg(svg))
+            case .fileEdit(let edit):
+                output.append(.fileEdit(edit))
+            case .markdown(let text):
+                appendMarkdownBlocks(text, to: &output,
+                                     usedRawFallback: &usedRawFallback)
+            }
+        }
+
+        guard !output.isEmpty else { return raw(source) }
+        return MarkdownDocument(blocks: output, usedRawFallback: usedRawFallback)
+    }
+
+    private static func appendMarkdownBlocks(
+        _ source: String,
+        to output: inout [Block],
+        usedRawFallback: inout Bool
+    ) {
+        guard !source.isEmpty else { return }
         for segment in MarkdownSourcePolicy.segments(of: source) {
             switch segment {
             case .verbatim(let text):
@@ -422,15 +457,354 @@ public struct MarkdownDocument: Equatable, Sendable {
                 output.append(contentsOf: blocks(from: parsed))
             }
         }
+    }
 
-        guard !output.isEmpty else { return raw(source) }
-        return MarkdownDocument(blocks: output, usedRawFallback: usedRawFallback)
+    private enum SpecialPiece {
+        case markdown(String)
+        case chart(String)
+        case html(String)
+        case svg(String)
+        case fileEdit(FinchFileEdit)
+    }
+
+    private struct Fence {
+        var character: Character
+        var count: Int
+        var info: String
+    }
+
+    /// Lifts chart, HTML, and proposed-file fences out before the markdown
+    /// parser sees them. A closed `finch-chart` fence always reaches the chart
+    /// view so invalid JSON gets a readable warning; an unclosed chart fence is
+    /// recovered once its body holds enough complete JSON to draw. HTML and
+    /// file proposals require a closing fence, so a half-streamed page is
+    /// never rendered or written.
+    private static func specialPieces(of source: String) -> [SpecialPiece] {
+        let lines = source.components(separatedBy: "\n")
+        var pieces: [SpecialPiece] = []
+        var buffer: [String] = []
+        var index = 0
+
+        func flushMarkdown() {
+            guard !buffer.isEmpty else { return }
+            pieces.append(.markdown(buffer.joined(separator: "\n")))
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let opening = fence(in: trimmed) else {
+                // The model sometimes writes a whole page with no fence at
+                // all. A complete document (opening `<!DOCTYPE html>` or
+                // `<html>`, closing `</html>`) is lifted like a fenced one,
+                // so it renders instead of reading as prose.
+                if isHTMLDocumentStart(trimmed) {
+                    if let documentEnd = bareHTMLDocumentEnd(from: index,
+                                                             in: lines) {
+                        flushMarkdown()
+                        pieces.append(.html(
+                            lines[(index + 1)..<documentEnd]
+                                .joined(separator: "\n")))
+                        index = documentEnd + 1
+                        continue
+                    }
+                    // No closing `</html>` before the answer ends: the
+                    // message ran out of tokens mid-page (these scenes are
+                    // thousands of tokens long). The rest of the answer IS
+                    // the document — browsers render truncated HTML
+                    // tolerantly, so lift it and let the preview show what
+                    // there is. The structural-tag test keeps a prose
+                    // sentence that merely mentions `<html>` from becoming
+                    // a page.
+                    if looksLikeTruncatedHTMLDocument(after: index,
+                                                      in: lines) {
+                        flushMarkdown()
+                        pieces.append(.html(
+                            lines[(index + 1)...].joined(separator: "\n")))
+                        index = lines.count
+                        continue
+                    }
+                }
+                buffer.append(line)
+                index += 1
+                continue
+            }
+
+            let language = opening.info.split(whereSeparator: {
+                $0 == " " || $0 == "\t"
+            }).first.map(String.init)?.lowercased() ?? ""
+
+            var body: [String] = []
+            var cursor = index + 1
+            var closed = false
+            while cursor < lines.count {
+                if isClosingFence(lines[cursor], for: opening) {
+                    closed = true
+                    break
+                }
+                body.append(lines[cursor])
+                cursor += 1
+            }
+
+            let bodyText = body.joined(separator: "\n")
+            let chartLanguage = language == ChartPrompt.fenceLanguage
+                || language == "chart"
+            let looksLikeChart = (chartLanguage || language == "json")
+                && FinchChartSpec.parse(bodyText) != nil
+            let isJSONChart = language == "json" && looksLikeChart
+            let rendersChart = chartLanguage ? (closed || looksLikeChart)
+                                             : isJSONChart
+            let isHTML = language == "html" || language == "htm"
+            let isSVG = language == "svg"
+            let fileEdit = closed
+                ? FinchFileEditParser.path(fromFenceInfo: opening.info).map {
+                    FinchFileEdit(
+                        path: $0,
+                        content: FinchFileEditParser.normalizedContent(
+                            bodyText))
+                }
+                : nil
+
+            if rendersChart {
+                flushMarkdown()
+                pieces.append(.chart(bodyText))
+                index = closed ? cursor + 1 : lines.count
+            } else if closed, isHTML, Self.hasVisibleHTMLContent(bodyText) {
+                flushMarkdown()
+                pieces.append(.html(bodyText))
+                index = cursor + 1
+            } else if closed, isSVG {
+                flushMarkdown()
+                pieces.append(.svg(bodyText))
+                index = cursor + 1
+            } else if closed, let fileEdit {
+                flushMarkdown()
+                pieces.append(.fileEdit(fileEdit))
+                index = cursor + 1
+            } else {
+                let end = closed ? cursor : lines.count - 1
+                buffer.append(contentsOf: lines[index...end])
+                index = closed ? cursor + 1 : lines.count
+            }
+        }
+
+        flushMarkdown()
+        return pieces
+    }
+
+    private static func fence(in trimmed: String) -> Fence? {
+        guard let first = trimmed.first,
+              first == "`" || first == "~" else {
+            return nil
+        }
+        let count = trimmed.prefix { $0 == first }.count
+        guard count >= 3 else { return nil }
+        let info = String(trimmed.dropFirst(count))
+            .trimmingCharacters(in: .whitespaces)
+        return Fence(character: first, count: count, info: info)
+    }
+
+    private static func isClosingFence(_ line: String,
+                                       for fence: Fence) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let run = trimmed.prefix { $0 == fence.character }.count
+        guard run >= fence.count else { return false }
+        return trimmed.dropFirst(run)
+            .trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// Wraps a standalone SVG in a complete HTML page with a readable
+    /// canvas, so the live preview shows it centered with `currentColor`
+    /// resolving against an explicit light background.
+    public static func svgPreviewHTML(_ svg: String) -> String {
+        """
+        <!doctype html>
+        <html><head><meta charset="utf-8"><style>
+        :root { color-scheme: light; }
+        html, body { height: 100%; margin: 0; }
+        body {
+          padding: 16px; box-sizing: border-box;
+          background: #ffffff; color: #000000;
+          display: flex; align-items: center; justify-content: center;
+        }
+        svg { max-width: 100%; max-height: 100%; width: 100%; height: 100%; }
+        </style></head><body>
+        \(svg)
+        </body></html>
+        """
+    }
+
+    /// True when an HTML fence has something visible to preview. A snippet
+    /// containing only an empty styled wrapper and comments would otherwise
+    /// mount a large blank live-preview card; it stays a code block instead.
+    static func hasVisibleHTMLContent(_ html: String) -> Bool {
+        var text = html
+        if let comments = try? NSRegularExpression(
+            pattern: "<!--.*?-->",
+            options: [.dotMatchesLineSeparators]) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = comments.stringByReplacingMatches(
+                in: text, range: range, withTemplate: "")
+        }
+        let lower = text.lowercased()
+        let visualTags = [
+            "<svg", "<canvas", "<img", "<video", "<iframe", "<picture",
+            "<object", "<embed", "<hr", "<input", "<button", "<select",
+            "<textarea", "<table",
+        ]
+        if visualTags.contains(where: { lower.contains($0) }) { return true }
+        if let tags = try? NSRegularExpression(pattern: "<[^>]+>") {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = tags.stringByReplacingMatches(
+                in: text, range: range, withTemplate: "")
+        }
+        return text.contains { !$0.isWhitespace }
+    }
+
+    /// The body of the most recent renderable page in an answer — the last
+    /// closed `html` fence or the last complete fence-less HTML document,
+    /// whichever ends later — or nil. The same cheap line scan a streaming
+    /// bubble runs per token: nothing here touches the markdown parser.
+    public static func lastRenderableHTML(in source: String) -> String? {
+        let lines = source.components(separatedBy: "\n")
+        var bestEnd = -1
+        var best: String?
+        var index = 0
+        while index < lines.count {
+            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+            if let opening = fence(in: trimmed) {
+                let language = opening.info.split(whereSeparator: {
+                    $0 == " " || $0 == "\t"
+                }).first.map(String.init)?.lowercased() ?? ""
+
+                var body: [String] = []
+                var cursor = index + 1
+                var closed = false
+                while cursor < lines.count {
+                    if isClosingFence(lines[cursor], for: opening) {
+                        closed = true
+                        break
+                    }
+                    body.append(lines[cursor])
+                    cursor += 1
+                }
+                if closed, language == "html" || language == "htm",
+                   cursor > bestEnd {
+                    bestEnd = cursor
+                    best = body.joined(separator: "\n")
+                } else if closed, language == "svg", cursor > bestEnd {
+                    bestEnd = cursor
+                    best = Self.svgPreviewHTML(
+                        body.joined(separator: "\n"))
+                }
+                index = closed ? cursor + 1 : lines.count
+                continue
+            }
+            if isHTMLDocumentStart(trimmed),
+               let documentEnd = bareHTMLDocumentEnd(from: index, in: lines),
+               documentEnd > bestEnd {
+                bestEnd = documentEnd
+                best = lines[(index + 1)..<documentEnd].joined(separator: "\n")
+                index = documentEnd + 1
+                continue
+            }
+            index += 1
+        }
+        return best
+    }
+
+    /// The line a fence-less HTML document opens on.
+    private static func isHTMLDocumentStart(_ trimmed: String) -> Bool {
+        let lower = trimmed.lowercased()
+        return lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html")
+    }
+
+    /// The line a fence-less HTML document closes on.
+    private static func isHTMLDocumentEnd(_ trimmed: String) -> Bool {
+        let lower = trimmed.lowercased()
+        return lower == "</html>" || lower.hasPrefix("</html>")
+    }
+
+    /// The index of the closing `</html>` of a document that opens at
+    /// `start`, or nil while the document is incomplete.
+    private static func bareHTMLDocumentEnd(
+        from start: Int, in lines: [String]
+    ) -> Int? {
+        var cursor = start + 1
+        while cursor < lines.count {
+            if isHTMLDocumentEnd(
+                lines[cursor].trimmingCharacters(in: .whitespaces)) {
+                return cursor
+            }
+            cursor += 1
+        }
+        return nil
+    }
+
+    /// Whether everything after `start` looks like an HTML document the
+    /// token cap cut short: it carries structural markup — a script, style,
+    /// canvas, div or svg element — not just a prose mention of a tag name.
+    private static func looksLikeTruncatedHTMLDocument(
+        after start: Int, in lines: [String]
+    ) -> Bool {
+        guard start + 1 < lines.count else { return false }
+        let body = lines[(start + 1)...].joined(separator: "\n").lowercased()
+        return body.contains("<script")
+            || body.contains("<style")
+            || body.contains("<canvas")
+            || body.contains("<div")
+            || body.contains("<svg")
     }
 
     private static func raw(_ source: String) -> MarkdownDocument {
         MarkdownDocument(
             blocks: [.paragraph(AttributedString(source))],
             usedRawFallback: true)
+    }
+
+    /// The body of the last closed `html` fence in an answer, or nil.
+    ///
+    /// This is the cheap line scan a streaming bubble runs per token: the
+    /// full `parse` already requires an HTML fence to be closed, but the
+    /// bubble needs to know *now* — while the reply still streams — that a
+    /// page just became complete enough to render live. Nothing here touches
+    /// the markdown parser, so calling it on every streaming update costs a
+    /// line walk, not an `AttributedString`.
+    public static func lastClosedHTMLFence(in source: String) -> String? {
+        let lines = source.components(separatedBy: "\n")
+        var result: String?
+        var index = 0
+        while index < lines.count {
+            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+            guard let opening = fence(in: trimmed) else {
+                index += 1
+                continue
+            }
+            let language = opening.info.split(whereSeparator: {
+                $0 == " " || $0 == "\t"
+            }).first.map(String.init)?.lowercased() ?? ""
+
+            var body: [String] = []
+            var cursor = index + 1
+            var closed = false
+            while cursor < lines.count {
+                if isClosingFence(lines[cursor], for: opening) {
+                    closed = true
+                    break
+                }
+                body.append(lines[cursor])
+                cursor += 1
+            }
+
+            if closed, language == "html" || language == "htm" {
+                result = body.joined(separator: "\n")
+            }
+            // An unclosed fence runs to the end of the answer, so nothing
+            // after it can close another one.
+            index = closed ? cursor + 1 : lines.count
+        }
+        return result
     }
 
     private static func blocks(from parsed: AttributedString) -> [Block] {

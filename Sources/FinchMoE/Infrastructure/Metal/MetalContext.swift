@@ -107,8 +107,11 @@ public final class MetalContext: @unchecked Sendable {
 
     private static func shaderURL(module: String) -> URL? {
         guard let subdirectory = shaderSubdirectories[module] else { return nil }
-        return Bundle.module.url(forResource: module, withExtension: "metal",
-                                 subdirectory: subdirectory)
+        return FinchResourceLocator.url(
+            forResource: module,
+            withExtension: "metal",
+            subdirectory: subdirectory,
+            bundleName: "FinchApp_FinchMoE.bundle")
     }
 
     private static func compileShaderLibrary(device: MTLDevice) throws -> MTLLibrary {

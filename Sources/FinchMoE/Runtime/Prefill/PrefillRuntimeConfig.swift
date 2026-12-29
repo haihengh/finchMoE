@@ -144,6 +144,81 @@ enum PrefillChunkPlanner {
         }
         return spans
     }
+
+    /// Chunk spans that never split a protected (image) range.
+    ///
+    /// A chunk's attention runs after its K/V is committed, so an image token
+    /// can see the rest of its image only when the whole run lives in that
+    /// chunk. Protected ranges are absolute KV positions and must be sorted,
+    /// non-overlapping, and no longer than the chunk.
+    static func spans(tokenCount: Int,
+                             startPosition: Int,
+                             chunkTokens: Int,
+                             protectedRanges: [Range<Int>]) throws
+        -> [PrefillChunkSpan] {
+        precondition(tokenCount >= 0, "prefill tokenCount must be non-negative")
+        precondition(startPosition >= 0, "prefill startPosition must be non-negative")
+        let chunk = max(1, min(chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
+        guard tokenCount > 0 else { return [] }
+        let limit = startPosition + tokenCount
+        var ranges: [(lower: Int, upper: Int)] = []
+        ranges.reserveCapacity(protectedRanges.count)
+        for range in protectedRanges {
+            guard !range.isEmpty,
+                  range.lowerBound >= startPosition,
+                  range.upperBound <= limit else {
+                throw PrefillError.multimodalUnsupported(
+                    "image block \(range) is outside the prefill range")
+            }
+            guard range.count <= chunk else {
+                throw PrefillError.multimodalUnsupported(
+                    "image block \(range) has \(range.count) tokens, above the "
+                    + "\(chunk)-token prefill chunk; raise the chunk size")
+            }
+            if let previous = ranges.last {
+                guard range.lowerBound >= previous.upper else {
+                    throw PrefillError.multimodalUnsupported(
+                        "image blocks must be sorted and non-overlapping")
+                }
+            }
+            ranges.append((range.lowerBound, range.upperBound))
+        }
+
+        var spans: [PrefillChunkSpan] = []
+        spans.reserveCapacity((tokenCount + chunk - 1) / chunk + ranges.count)
+        var offset = 0
+        while offset < tokenCount {
+            let absoluteStart = startPosition + offset
+            // A previous span must never stop in the middle of a protected
+            // range; the greedy cut below guarantees this, but a malformed
+            // caller is rejected here rather than silently mis-masked.
+            if let straddling = ranges.first(where: {
+                $0.lower < absoluteStart && $0.upper > absoluteStart
+            }) {
+                throw PrefillError.multimodalUnsupported(
+                    "prefill offset \(absoluteStart) falls inside image block "
+                    + "\(straddling.lower)..<\(straddling.upper)")
+            }
+            var end = min(offset + chunk, tokenCount)
+            let absoluteEnd = startPosition + end
+            if let split = ranges.first(where: {
+                $0.lower > absoluteStart && $0.lower < absoluteEnd
+                    && $0.upper > absoluteEnd
+            }) {
+                end = split.lower - startPosition
+            }
+            guard end > offset else {
+                throw PrefillError.multimodalUnsupported(
+                    "could not place image block at \(absoluteStart) inside a chunk")
+            }
+            spans.append(PrefillChunkSpan(tokenOffset: offset,
+                                          tokenCount: end - offset,
+                                          startPosition: absoluteStart,
+                                          completedCount: end))
+            offset = end
+        }
+        return spans
+    }
 }
 
 public enum PrefillKVStorageMode: String, Sendable, Equatable {
@@ -267,5 +342,16 @@ public struct PrefillRuntimeConfig: Sendable, Equatable {
                      "unsupported prefill chunk size")
         return PrefillRuntimeConfig(mode: .chunked, chunkTokens: baselineChunkTokens,
                                     chunkChoice: .auto)
+    }
+
+    /// A chunked config for an *effective* chunk that need not be one of the
+    /// user-selectable sizes. The runner uses this to size scratch to the
+    /// actual prompt when the prompt is shorter than the configured ceiling,
+    /// so a 40-token request does not allocate a 4,096-token arena.
+    static func chunkedClamped(chunkTokens: Int) -> PrefillRuntimeConfig {
+        PrefillRuntimeConfig(
+            mode: .chunked,
+            chunkTokens: max(1, min(chunkTokens, maxChunkTokens)),
+            chunkChoice: .fixed)
     }
 }

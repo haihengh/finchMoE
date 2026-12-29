@@ -128,8 +128,10 @@ public struct AppTokenEvent: Equatable, Sendable {
 
 public enum AppInferenceEvent: Equatable, Sendable {
     /// `cached` is how many prompt tokens came back from the retained KV
-    /// prefix and were never part of this turn's prefill work.
-    case prefillProgress(done: Int, total: Int, cached: Int)
+    /// prefix and were never part of this turn's prefill work. `elapsedSeconds`
+    /// is wall time since the text prefill started, so the HUD can show a live
+    /// prefill rate without guessing at timestamps that include image encoding.
+    case prefillProgress(done: Int, total: Int, cached: Int, elapsedSeconds: Double)
     case token(AppTokenEvent)
     case finished(AppDiagnostics)
     case cancelled(AppDiagnostics)

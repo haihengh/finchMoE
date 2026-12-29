@@ -123,30 +123,86 @@ public struct AppRuntimeOptions: Equatable, Sendable {
     /// long after the engine default became 1,024.
     public static let defaultPrefillChunkTokens = RuntimeConfiguration.defaultPrefillChunkTokens
 
+    /// The largest chunk this host and model should offer.
+    ///
+    /// Measured on the 3.8 125B (2,940-token prompt, M5 Max 36 GB): chunk
+    /// 1,024 → 4,096 cut external-SSD prefill 69.5 → 48.3 s and internal-SSD
+    /// prefill 39.3 → 36.5 s. The 4,096 scratch is ~0.43 MiB/token (~1.76 GB)
+    /// on 3.8, so this is gated by physical memory: 24 GiB+ → 4,096,
+    /// 12–23 GiB → 2,048, below that → 1,024. A jetsam-managed device stays at
+    /// 1,024; the 3.8-vision cap can lower it further to 128.
+    public static func maximumPrefillChunkTokens(
+        for architecture: ArchConfig,
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        underJetsam: Bool = AppModelMemoryBudget.runsUnderAJetsamCeiling
+    ) -> Int {
+        // Gemma's sliding-window KV cache is sized by
+        // `slidingWindow + prefillChunk`; raising it here would add ~100 MiB
+        // per 1,024 rows across 25 layers at every context length. Qwen's
+        // linear-attention layers have no KV rows, so only the 3.6/3.8 paths
+        // get the larger chunk.
+        if architecture.isGemma4 { return 1024 }
+        if underJetsam { return 1024 }
+        let gib = physicalMemory / (1 << 30)
+        if gib >= 24 { return 4096 }
+        if gib >= 12 { return 2048 }
+        return 1024
+    }
+
+    /// The chunk a fresh settings file starts on. Existing settings are never
+    /// overwritten; this only decides the initial value for a new install.
+    public static func recommendedPrefillChunkTokens(
+        for architecture: ArchConfig,
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        underJetsam: Bool = AppModelMemoryBudget.runsUnderAJetsamCeiling
+    ) -> Int {
+        maximumPrefillChunkTokens(for: architecture,
+                                  physicalMemory: physicalMemory,
+                                  underJetsam: underJetsam)
+    }
+
     public var expertCacheSlots: Int
     public var expertCachePolicy: AppExpertCachePolicy
     public var prefillEnabled: Bool
     public var prefillChunkTokens: Int
+    /// The Phase 1 planner picks the chunk per request; `prefillChunkTokens`
+    /// is the baseline it has to beat.
+    public var prefillAuto: Bool
     public var rdadvisePolicy: AppRDAdvicePolicy
     public var modelVerification: AppModelVerification
     /// How full-attention K/V bytes are stored. Load-time: changing it forces a
     /// reload, which is why it lives in the runtime key as well.
     public var kvCacheMode: AppKVCacheMode
+    /// The PLE resident row cache's capacity in rows (Phase 4). Device-derived
+    /// rather than a user setting: `AppModelMemoryBudget` owns the default, and
+    /// 0 would disable the cache. Load-time, because the runner builds the
+    /// cache with its PLE host.
+    public var pleCacheRows: Int
+    /// Phase 5's cross-layer expert ring. Device-derived: on for a Mac with
+    /// room, off under a jetsam ceiling (its two segments are resident app
+    /// memory). Load-time.
+    public var prefillRing: Bool
 
     public init(expertCacheSlots: Int = 16,
                 expertCachePolicy: AppExpertCachePolicy = .lfu,
                 prefillEnabled: Bool = true,
                 prefillChunkTokens: Int = RuntimeConfiguration.defaultPrefillChunkTokens,
+                prefillAuto: Bool = false,
                 rdadvisePolicy: AppRDAdvicePolicy = .off,
                 modelVerification: AppModelVerification = .automatic,
-                kvCacheMode: AppKVCacheMode = .fp16) {
+                kvCacheMode: AppKVCacheMode = .fp16,
+                pleCacheRows: Int = AppModelMemoryBudget.pleCacheRows(),
+                prefillRing: Bool = AppModelMemoryBudget.prefillRing()) {
         self.expertCacheSlots = expertCacheSlots
         self.expertCachePolicy = expertCachePolicy
         self.prefillEnabled = prefillEnabled
         self.prefillChunkTokens = prefillChunkTokens
+        self.prefillAuto = prefillAuto
         self.rdadvisePolicy = rdadvisePolicy
         self.modelVerification = modelVerification
         self.kvCacheMode = kvCacheMode
+        self.pleCacheRows = pleCacheRows
+        self.prefillRing = prefillRing
     }
 
     /// The one way persisted settings become runtime options. There are two
@@ -159,6 +215,7 @@ public struct AppRuntimeOptions: Equatable, Sendable {
                   expertCachePolicy: settings.expertCachePolicy,
                   prefillEnabled: settings.prefillEnabled,
                   prefillChunkTokens: settings.prefillChunkTokens,
+                  prefillAuto: settings.prefillAuto,
                   modelVerification: settings.modelVerification,
                   kvCacheMode: settings.kvCacheMode)
     }
@@ -172,14 +229,23 @@ public struct AppRuntimeOptions: Equatable, Sendable {
             throw AppInferenceError.invalidRequest(
                 "prefill chunk size must be one of \(Self.allowedPrefillChunkTokens)")
         }
+        guard pleCacheRows >= 0 else {
+            throw AppInferenceError.invalidRequest(
+                "PLE cache rows must be non-negative")
+        }
     }
 
     public var prefillConfig: PrefillRuntimeConfig {
-        prefillEnabled ? .production(chunkTokens: prefillChunkTokens) : .off
+        guard prefillEnabled else { return .off }
+        return prefillAuto ? .auto(baselineChunkTokens: prefillChunkTokens)
+                           : .production(chunkTokens: prefillChunkTokens)
     }
 
     public var resultSummary: String {
-        let prefill = prefillEnabled ? "prefill \(prefillChunkTokens)" : "prefill off"
+        let prefill = prefillEnabled
+            ? (prefillAuto ? "auto prefill (baseline \(prefillChunkTokens))"
+                           : "prefill \(prefillChunkTokens)")
+            : "prefill off"
         // Exhaustive on purpose: as a ternary this labelled every mode that was
         // not `.fullSha256` as "trusted receipt", which is the one thing
         // `automatic` is not -- it takes the receipt only when the receipt is
@@ -195,6 +261,44 @@ public struct AppRuntimeOptions: Equatable, Sendable {
         return "Cache \(expertCacheSlots) \(expertCachePolicy.label), \(prefill), \(kvCacheMode.shortLabel), RDADVISE \(rdadvisePolicy.label.lowercased()), \(verification)"
     }
 
+    /// The expert-cache slots the picker offers, capped by the host's memory.
+    ///
+    /// 256 is the resident mode: a layer's whole expert table fits, so every
+    /// chunk after the first hits (8K external prefill −42 %, internal −7 %)
+    /// and decode stops touching the drive entirely (+9.7 % tok/s on the 4K
+    /// soak). It costs ~17 GB on a 35B install (40 layers × 256 × 1.69 MiB),
+    /// and the memguard soak shows that is too much for 36 GiB: an 8K run
+    /// drove 9.2 GB of swap and a 32K run ballooned the compressor to 9.8 GB.
+    /// It is therefore gated to ≥48 GiB Macs running a 256-expert family —
+    /// the 125B's stride would need ~32 GB for the same slots. 64/128 are not
+    /// offered: below the per-layer table size they thrash (measured: 128
+    /// slots kept the 8K prefill at the full 124 GB of reads).
+    public static func offeredExpertCacheSlots(
+        for architecture: ArchConfig,
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        underJetsam: Bool = AppModelMemoryBudget.runsUnderAJetsamCeiling
+    ) -> [Int] {
+        let base = allowedSlotCounts.filter { $0 <= 32 }
+        guard maximumExpertCacheSlots(for: architecture,
+                                      physicalMemory: physicalMemory,
+                                      underJetsam: underJetsam) >= 256 else {
+            return base
+        }
+        return base + [256]
+    }
+
+    /// The largest slot count this host and model can actually use.
+    public static func maximumExpertCacheSlots(
+        for architecture: ArchConfig,
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        underJetsam: Bool = AppModelMemoryBudget.runsUnderAJetsamCeiling
+    ) -> Int {
+        guard !underJetsam,
+              physicalMemory >= UInt64(48) * 1_073_741_824,
+              architecture.numExperts <= 256 else { return 32 }
+        return 256
+    }
+
     public static func slotsLabel(for slots: Int) -> String {
         switch slots {
         case 8: "8, -0.8 GB"
@@ -202,6 +306,7 @@ public struct AppRuntimeOptions: Equatable, Sendable {
         case 16: "16, Default"
         case 24: "24, +0.8 GB"
         case 32: "32, +1.61 GB"
+        case 256: "256, ~17 GB resident"
         default: "\(slots)"
         }
     }
@@ -226,7 +331,9 @@ public struct AppRuntimeOptions: Equatable, Sendable {
             prefillChunkTokens: prefillChunkTokens,
             forceLogitsHead: forceLogitsHead,
             prefillTileExperts: Self.prefillTileExperts(forSlots: expertCacheSlots),
-            kvStorageMode: kvCacheMode.kvStorageMode)
+            kvStorageMode: kvCacheMode.kvStorageMode,
+            pleCacheRows: pleCacheRows,
+            prefillRing: prefillRing)
     }
 }
 
@@ -238,6 +345,12 @@ public struct AppLoadedRuntimeKey: Equatable, Sendable {
     public var rdadvisePolicy: AppRDAdvicePolicy
     public var modelVerification: AppModelVerification
     public var kvCacheMode: AppKVCacheMode
+    /// The PLE row cache is built with the runner, so its capacity is a
+    /// load-time choice like the slots and the chunk.
+    public var pleCacheRows: Int
+    /// The ring's segments are allocated with the model, so toggling it is a
+    /// reload.
+    public var prefillRing: Bool
     /// The engine builds its prefill path from these, so a session loaded
     /// with one chunk size cannot serve a request built for another — the
     /// regenerate must be flagged here or the next run fails late instead.
@@ -256,6 +369,8 @@ public struct AppLoadedRuntimeKey: Equatable, Sendable {
         self.rdadvisePolicy = options.rdadvisePolicy
         self.modelVerification = options.modelVerification
         self.kvCacheMode = options.kvCacheMode
+        self.pleCacheRows = options.pleCacheRows
+        self.prefillRing = options.prefillRing
         self.prefillEnabled = options.prefillEnabled
         self.prefillChunkTokens = options.prefillChunkTokens
         self.forceLogitsHead = forceLogitsHead

@@ -54,6 +54,10 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
     /// Images attached to a user turn. Optional so archives written before
     /// attachments existed still decode.
     public var attachments: [ChatImageAttachment]?
+    /// Text documents attached to a user turn. The extracted text is stored
+    /// here because it is replayed as part of the turn; optional so archives
+    /// written before document attachments existed still decode.
+    public var documents: [ChatDocumentAttachment]?
 
     public init(id: UUID = UUID(),
                 role: ChatRole,
@@ -61,7 +65,8 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
                 createdAt: Date = Date(),
                 isComplete: Bool = true,
                 failureText: String? = nil,
-                attachments: [ChatImageAttachment]? = nil) {
+                attachments: [ChatImageAttachment]? = nil,
+                documents: [ChatDocumentAttachment]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -69,6 +74,7 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
         self.isComplete = isComplete
         self.failureText = failureText
         self.attachments = attachments
+        self.documents = documents
     }
 
     /// True while this message is the streaming placeholder of a running
@@ -84,6 +90,8 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
     /// truncated output.
     public var isReplayable: Bool {
         isComplete && failureText == nil
-            && (!text.isEmpty || !(attachments?.isEmpty ?? true))
+            && (!text.isEmpty
+                || !(attachments?.isEmpty ?? true)
+                || !(documents?.isEmpty ?? true))
     }
 }

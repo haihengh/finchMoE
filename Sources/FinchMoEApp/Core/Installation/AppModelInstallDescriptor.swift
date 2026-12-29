@@ -153,6 +153,54 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         architecture: .gemma4_26B_A4B,
         shortDisplayName: "Gemma 4 26B")
 
+    /// The Gemma 4 build plus its ~1.14 GB vision tower and 4-bit projected
+    /// embedder. The text bytes are identical to `.default`; `requiresVision`
+    /// is the capability axis the probe uses to keep the two directories from
+    /// claiming each other. The published `.finch` distribution carries the
+    /// same text and vision bytes, so a fresh install downloads and verifies
+    /// the manifest instead of streaming and repacking the upstream MLX
+    /// checkpoint.
+    ///
+    /// Sizes measured 2026-11-17 from the published artifact: 39 manifest
+    /// entries totalling 15,432,894,586 bytes, an 8,331-byte manifest, and a
+    /// 6,564-byte local receipt. The vision container is 1,140,973,024 bytes
+    /// (358 BF16/U32 tensors plus header) with two config sidecars.
+    public static let gemma4_vision = AppModelInstallDescriptor(
+        displayName: "Gemma 4 26B-A4B IT 4-bit (Vision)",
+        repoID: "mlx-community/gemma-4-26b-a4b-it-4bit",
+        revision: "0d77464eeb233a2da68ebf9d7dc4edaac7db956d",
+        sourceIndexSHA256: "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13",
+        routedExpertBits: 4,
+        approximateDownloadBytes: gemma4VisionDistribution.approximateDownloadBytes,
+        installedBytes: gemma4VisionDistribution.installedBytes,
+        rangeStagingBytes: 0,
+        reserveBytes: distributionReserveBytes,
+        architecture: .gemma4_26B_A4B,
+        shortDisplayName: "Gemma 4 26B Vision",
+        requiresVision: true,
+        finchDistribution: gemma4VisionDistribution)
+
+    /// Apple's own Foundation Models engine — the "AFM" picker row. No
+    /// install, no FinchMoE runtime: the OS owns the model assets (on-device,
+    /// with private cloud compute where the system routes it). The
+    /// `architecture` is a placeholder so the shared descriptor type stays
+    /// total; nothing here ever feeds a FinchMoE load. The fake source hash
+    /// keeps the probe machinery inert: `AppModel.isAppleEngine` short-
+    /// circuits the install paths before any probe runs.
+    public static let afm = AppModelInstallDescriptor(
+        displayName: "Apple Foundation Models (AFM)",
+        repoID: "apple/foundation-models",
+        revision: "",
+        sourceIndexSHA256: "afm-apple-engine",
+        weightsSHA256: nil,
+        routedExpertBits: nil,
+        approximateDownloadBytes: 0,
+        installedBytes: 0,
+        rangeStagingBytes: 0,
+        reserveBytes: 0,
+        architecture: .gemma4_26B_A4B,
+        shortDisplayName: "AFM")
+
     /// Qwen 3.6 35B-A3B, the 4-bit routed-expert build. Same checkpoint as
     /// `.qwen3_6_3bit` — resident weights byte-identical, only
     /// `packed_experts/` differs — so the two are separate entries pinning
@@ -176,6 +224,25 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         reserveBytes: 0,
         architecture: .qwen3_6_35B_A3B,
         shortDisplayName: "Qwen 3.6 4-bit")
+
+    /// The 3.6 4-bit build plus the source BF16 vision tower. Text bytes are
+    /// identical to `.qwen3_6`; `requiresVision` is what the probe uses to
+    /// keep the two directories from claiming each other.
+    public static let qwen3_6_4bit_vision = AppModelInstallDescriptor(
+        displayName: "Qwen 3.6 35B-A3B 4-bit (Vision)",
+        repoID: "Qwen/Qwen3.6-35B-A3B",
+        revision: "",
+        sourceIndexSHA256: "41b9356101ebf8e7519e150dc811f80c4226e727301fbb032b890f006ed0be83",
+        weightsSHA256: "9644b61a7369787c4397f2f8272e9e95f3eaaf11d6d7be40164a6ec288a8228d",
+        routedExpertBits: 4,
+        approximateDownloadBytes: qwen36VisionFourBitDistribution.approximateDownloadBytes,
+        installedBytes: 20_952_723_294,
+        rangeStagingBytes: 0,
+        reserveBytes: distributionReserveBytes,
+        architecture: .qwen3_6_35B_A3B,
+        shortDisplayName: "Qwen 3.6 4-bit Vision",
+        requiresVision: true,
+        finchDistribution: qwen36VisionFourBitDistribution)
 
     /// Qwen 3.6 35B-A3B at 3-bit routed experts — the base 3.6 the app
     /// installs. Carries the published distribution (`qwen36ThreeBitDistribution`);
@@ -215,11 +282,9 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         finchDistribution: qwen36VisionThreeBitDistribution)
 
     /// Qwen4-35B-A3B, the Qwen3.8 architecture at the 3.6 35B geometry. Both
-    /// rows carry the published vision install and are downloadable from the
-    /// app; the 4-bit build is the quality pick, the 3-bit build the smaller
-    /// and slightly faster one. `weightsSHA256` is identical across the two
-    /// widths (only `packed_experts/` differs), so `routedExpertBits` and the
-    /// vision capability are what keep the probe from claiming the wrong one.
+    /// widths are published as vision-bearing `.finch` installs, so the rows
+    /// download rather than repack; `repoID`/`revision` stay the upstream
+    /// checkpoint provenance the probe matches on.
     public static let qwen4_4bit_vision = AppModelInstallDescriptor(
         displayName: "Qwen 4 35B-A3B 4-bit (Vision)",
         repoID: "Qwen/Qwen4-35B-A3B",
@@ -594,7 +659,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     /// first-match-wins. Each family therefore keeps its 4-bit entry first, so
     /// that fallback answers exactly as it did before widths existed.
     public static let installable: [AppModelInstallDescriptor] = [
-        .qwen3_6, .qwen3_6_3bit, .qwen3_6_3bit_vision,
+        .qwen3_6, .qwen3_6_4bit_vision, .qwen3_6_3bit, .qwen3_6_3bit_vision,
         .qwen4_4bit_vision, .qwen4_3bit_vision,
         .qwen3_6_abliterated, .qwen3_6_abliterated_vision,
         .qwen3_6_abliterated_3bit, .qwen3_6_abliterated_3bit_vision,
@@ -604,6 +669,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         .qwen3_8_abliterated, .qwen3_8_abliterated_vision,
         .qwen3_8_abliterated_3bit, .qwen3_8_abliterated_3bit_vision,
         .qwen3_8_abliterated_2bit, .qwen3_8_abliterated_2bit_vision,
+        .gemma4_vision,
     ]
 }
 
@@ -627,6 +693,16 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
 // fail, which is deliberate (the alternative is a dead endpoint that looks
 // live).
 
+/// The Gemma vision install published from `scratch/gemma4-vision.finch`.
+/// `approximateDownloadBytes` is the manifest's declared payload (the
+/// downloader fetches those files and `manifest.json` itself); `installedBytes`
+/// adds the manifest and the locally written receipt.
+private let gemma4VisionDistribution = FinchDistribution(
+    repoID: "haihengh/gemma-4-26B-A4B-it-finch-4bit-vision",
+    revision: "d7be338c465911b98115c35cf84caecd1dbcbbc0",
+    approximateDownloadBytes: 15_432_894_586,
+    installedBytes: 15_432_909_481)
+
 private let qwen36ThreeBitDistribution = FinchDistribution(
     repoID: "haihengh/Qwen3.6-35B-A3B-finch-3bit",
     revision: "8a6734f672742102dcb42ec8c106f10f3a83182d",
@@ -638,6 +714,16 @@ private let qwen36ThreeBitAbliteratedDistribution = FinchDistribution(
     revision: "0c9e9701c0f609df2ae65fa232ab9b615401b8d5",
     approximateDownloadBytes: 16_032_957_550,
     installedBytes: 16_032_975_496)
+
+/// The 4-bit base build plus the source BF16 vision tower, repacked
+/// 2026-12-27 from `models/Qwen3.6-35B-A3B-bf16` with `--routed-expert-bits 4
+/// --include-vision`. Text bytes are byte-identical to `.qwen3_6`; the extra
+/// payload is the 333-tensor BF16 vision tower plus configs.
+private let qwen36VisionFourBitDistribution = FinchDistribution(
+    repoID: "haihengh/Qwen3.6-35B-A3B-finch-4bit-vision",
+    revision: "c3c18d644fe58e5296d05bf5ec40e7648fb8a940",
+    approximateDownloadBytes: 20_952_704_434,
+    installedBytes: 20_952_723_294)
 
 /// Vision-bearing siblings. Their text bytes are identical to the text rows
 /// above; the extra payload is the 333-tensor BF16 vision tower plus configs.

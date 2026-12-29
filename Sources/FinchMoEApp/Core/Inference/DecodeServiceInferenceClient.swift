@@ -16,9 +16,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     private struct Connection {
         var input: FileHandle?
         var responses: DecodeServiceResponseRouter?
+        var process: Process?
         var loadedDirectory: URL?
-        var launchLabel: String?
-        var socketPath: String?
     }
 
     private let connection = Mutex(Connection())
@@ -39,6 +38,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     }
 
     public init(serviceURL: URL? = nil) {
+        // A helper that exits mid-stream (crash, sandbox denial) must surface
+        // as a thrown write error, not kill the app with SIGPIPE.
+        _ = signal(SIGPIPE, SIG_IGN)
         self.serviceURL = serviceURL ?? Self.defaultServiceURL()
     }
 
@@ -146,7 +148,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                            let total = event.prefillTotal {
                             continuation.yield(.prefillProgress(
                                 done: done, total: total,
-                                cached: event.cachedPromptTokens ?? 0))
+                                cached: event.cachedPromptTokens ?? 0,
+                                elapsedSeconds: event.prefillSeconds ?? 0))
                             continue
                         }
                         if event.kind == .snapshot {
@@ -213,8 +216,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                 DecodeServiceCommand.shutdown))
             try? input.close()
         }
-        if let label = state.launchLabel { Self.removeLaunchJob(label: label) }
-        if let socketPath = state.socketPath { unlink(socketPath) }
+        if let process = state.process, process.isRunning {
+            process.terminate()
+        }
     }
 
     private func ensureProcess() throws
@@ -223,73 +227,49 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         return try launchIndependentService()
     }
 
+    /// Starts the bundled helper as a direct child process and talks to it over
+    /// its stdin/stdout pipes (the helper's no-argument transport).
+    ///
+    /// The earlier `launchctl bootstrap` + Unix-socket transport cannot run
+    /// inside the App Sandbox that the Mac App Store build uses: a sandboxed
+    /// app may not load a launchd job, and it may not create a socket under
+    /// `/private/tmp`. Pipes need no filesystem access at all. In the sandboxed
+    /// build the helper is signed with `com.apple.security.inherit`, so it runs
+    /// inside this app's sandbox and can read the same model container.
     private func launchIndependentService() throws
         -> (input: FileHandle, responses: DecodeServiceResponseRouter) {
         guard FileManager.default.isExecutableFile(atPath: serviceURL.path) else {
             throw AppInferenceError.modelLoadFailed(
                 "decode service executable is missing at \(serviceURL.path); run swift build -c release before launching the app")
         }
-        let identifier = "\(getuid()).\(getpid()).\(UUID().uuidString.lowercased())"
-        let label = "com.finchmoe.decode.\(identifier)"
-        let socketPath = "/private/tmp/finchmoe-decode-\(identifier).sock"
-        let propertyListURL = URL(
-            fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("\(label).plist")
-        let propertyList: [String: Any] = [
-            "Label": label,
-            "ProgramArguments": [
-                serviceURL.path,
-                "--socket", socketPath,
-                "--launch-label", label,
-            ],
-            "RunAtLoad": true,
-            "KeepAlive": false,
-            "ProcessType": "Interactive",
-        ]
-        let propertyListData = try PropertyListSerialization.data(
-            fromPropertyList: propertyList, format: .xml, options: 0)
-        try propertyListData.write(to: propertyListURL, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: propertyListURL) }
-
-        let launcher = Process()
-        let errors = Pipe()
-        launcher.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        launcher.arguments = [
-            "bootstrap", "gui/\(getuid())", propertyListURL.path,
-        ]
-        launcher.standardOutput = FileHandle.nullDevice
-        launcher.standardError = errors
-        try launcher.run()
-        launcher.waitUntilExit()
-        guard launcher.terminationStatus == 0 else {
-            let data = try? errors.fileHandleForReading.readToEnd()
-            let detail = data.flatMap { String(data: $0, encoding: .utf8) }?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let message = detail.flatMap { $0.isEmpty ? nil : $0 }
-                ?? "launchd could not start the decode service"
-            throw AppInferenceError.modelLoadFailed(message)
+        let toService = Pipe()
+        let fromService = Pipe()
+        let process = Process()
+        process.executableURL = serviceURL
+        process.standardInput = toService
+        process.standardOutput = fromService
+        process.standardError = FileHandle.nullDevice
+        process.qualityOfService = .userInteractive
+        do {
+            try process.run()
+        } catch {
+            throw AppInferenceError.modelLoadFailed(
+                "decode service could not start: \(error)")
         }
-
-        var lastError: Error?
-        for _ in 0..<200 {
-            do {
-                let handles = try DecodeUnixSocket.connect(path: socketPath)
-                let responses = DecodeServiceResponseRouter(output: handles.output)
-                connection.withLock {
-                    $0.input = handles.input
-                    $0.responses = responses
-                    $0.launchLabel = label
-                    $0.socketPath = socketPath
-                }
-                return (handles.input, responses)
-            } catch {
-                lastError = error
-                usleep(10_000)
-            }
+        // Only the child keeps the far ends of the pipes, so the helper sees
+        // EOF when this process closes its input (or dies), and this process
+        // sees EOF when the helper exits.
+        try? toService.fileHandleForReading.close()
+        try? fromService.fileHandleForWriting.close()
+        let input = toService.fileHandleForWriting
+        let responses = DecodeServiceResponseRouter(
+            output: fromService.fileHandleForReading)
+        connection.withLock {
+            $0.input = input
+            $0.responses = responses
+            $0.process = process
         }
-        Self.removeLaunchJob(label: label)
-        throw AppInferenceError.modelLoadFailed(
-            "decode service socket did not become ready: \(lastError.map(String.init(describing:)) ?? "unknown error")")
+        return (input, responses)
     }
 
     private func currentHandles()
@@ -365,16 +345,6 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             rdadvisePolicy: options.rdadvisePolicy.rawValue,
             modelVerification: options.modelVerification.rawValue,
             kvStorageMode: options.kvCacheMode.rawValue)
-    }
-
-    private static func removeLaunchJob(label: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["bootout", "gui/\(getuid())/\(label)"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try? process.run()
-        process.waitUntilExit()
     }
 
     private static func defaultServiceURL() -> URL {

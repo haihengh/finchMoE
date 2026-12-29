@@ -1,4 +1,5 @@
 import AppKit
+import FinchMoE
 import FinchMoEAppCore
 import FinchMoEMacPresentation
 import SwiftUI
@@ -13,9 +14,10 @@ import SwiftUI
 private final class ForegroundAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        if let iconURL = Bundle.module.url(
+        if let iconURL = FinchResourceLocator.url(
             forResource: "finchmoe-app-icon",
-            withExtension: "png"
+            withExtension: "png",
+            bundleName: "FinchApp_FinchMoEMac.bundle"
         ), let icon = NSImage(contentsOf: iconURL) {
             NSApp.applicationIconImage = icon
             NSApp.dockTile.display()
@@ -32,28 +34,57 @@ private final class ForegroundAppDelegate: NSObject, NSApplicationDelegate {
 struct FinchMoEMacApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: ForegroundAppDelegate
     @State private var model: AppModel
+    @State private var codeModel: CodeWorkspaceModel
+    @State private var harnessModel: HarnessWorkspaceModel
+    @State private var tools: ToolPreferencesModel
+    @State private var selectedTab: AppTab = .chat
 
     init() {
         #if DEBUG
         SnapshotHarness.runIfRequested()
         #endif
         AppModel.prepareModelStorage()
-        _model = State(initialValue: AppModel(
+        let appModel = AppModel(
             client: DecodeServiceInferenceClient(),
             settingsPersistenceEnabled: true,
             chatStore: ChatSessionFileStore(
-                fileURL: ChatSessionFileStore.defaultFileURL())))
+                fileURL: ChatSessionFileStore.defaultFileURL()))
+        _model = State(initialValue: appModel)
+        _codeModel = State(initialValue: CodeWorkspaceModel(appModel: appModel))
+        // Owned here, not by the tab view: a run must keep going (and keep
+        // its gate decisions) when the user visits another tab.
+        _harnessModel = State(initialValue: HarnessWorkspaceModel(appModel: appModel))
+        _tools = State(initialValue: ToolPreferencesModel(
+            store: ToolPreferencesStore(
+                fileURL: ToolPreferencesStore.defaultFileURL())))
     }
 
     var body: some Scene {
         Window("FinchMoE", id: "main") {
-            RootView(model: model)
-                .frame(minWidth: 1000, minHeight: 560)
+            RootView(model: model,
+                     codeModel: codeModel,
+                     harness: harnessModel,
+                     tools: tools,
+                     selectedTab: $selectedTab)
+                .frame(minWidth: 1120, minHeight: 640)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1240, height: 800)
+        .defaultSize(width: 1360, height: 860)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandMenu("View") {
+                Button("Chat") { selectedTab = .chat }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("Code") { selectedTab = .code }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("Harness") { selectedTab = .harness }
+                    .keyboardShortcut("3", modifiers: .command)
+                Button("Settings") { selectedTab = .settings }
+                    .keyboardShortcut("4", modifiers: .command)
+                Divider()
+                Button("Settings…") { selectedTab = .settings }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
             CommandMenu("Chat") {
                 Button("New Chat", action: model.newSession)
                     .keyboardShortcut("n", modifiers: .command)

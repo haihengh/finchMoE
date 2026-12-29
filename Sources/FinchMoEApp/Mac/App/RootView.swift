@@ -4,86 +4,102 @@ import SwiftUI
 
 struct RootView: View {
     let model: AppModel
-    @State private var showsSidebar = true
+    let codeModel: CodeWorkspaceModel
+    let harness: HarnessWorkspaceModel
+    let tools: ToolPreferencesModel
+    @Binding var selectedTab: AppTab
+    @State private var showsChatSidebar = true
+    @AppStorage(FinchAccentTheme.storageKey)
+    private var accentThemeRawValue = FinchAccentTheme.platformDefault.rawValue
+
+    private var accentTheme: FinchAccentTheme {
+        FinchAccentTheme(rawValue: accentThemeRawValue) ?? .platformDefault
+    }
 
     var body: some View {
-        HStack(spacing: 0) {
-            if showsSidebar {
-                ChatSessionSidebar(model: model)
-                    .frame(maxHeight: .infinity)
-                    .transition(.move(edge: .leading))
+        VStack(spacing: 0) {
+            AppTabBar(
+                selection: $selectedTab,
+                model: model,
+                sidebarToggle: selectedTab == .chat
+                    ? $showsChatSidebar : nil)
+
+            if let error = model.modelSelectionError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(error)
+                        .font(.caption)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Button {
+                        model.clearModelSelectionError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10))
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             Divider()
 
-            primaryContent
-                .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-
-            Divider()
-
-            InspectorView(model: model)
-                .frame(width: 320)
-                .frame(maxHeight: .infinity)
-                .background(Color(nsColor: .windowBackgroundColor))
+            tabContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .animation(.smooth(duration: 0.2), value: model.modelSelectionError)
         .containerBackground(for: .window) {
             LinearGradient(
                 colors: [
                     Color(nsColor: .windowBackgroundColor),
                     Color(nsColor: .windowBackgroundColor).mix(
-                        with: FinchMoEMacTheme.accentColor,
+                        with: accentTheme.color,
                         by: 0.04),
                 ],
                 startPoint: .top,
                 endPoint: .bottom)
         }
-        .tint(FinchMoEMacTheme.accentColor)
-        .animation(.smooth(duration: 0.25), value: showsSidebar)
-        .animation(.smooth(duration: 0.3), value: model.requiresModelInstallation)
-        .animation(.smooth(duration: 0.25), value: model.error)
-        .animation(.smooth(duration: 0.2), value: model.presentation.conversationAction)
-        .transaction { transaction in
-            if model.isRunning {
-                transaction.animation = nil
+        .tint(accentTheme.color)
+        .environment(\.finchAccentColor, accentTheme.color)
+        .preferredColorScheme(appearance.colorScheme)
+    }
+
+    @AppStorage(FinchAppearance.storageKey)
+    private var appearanceRawValue = FinchAppearance.default.rawValue
+
+    private var appearance: FinchAppearance {
+        FinchAppearance(rawValue: appearanceRawValue) ?? .default
+    }
+
+    @ViewBuilder
+    private var tabContent: some View {
+        switch selectedTab {
+        case .chat:
+            ChatTabView(model: model,
+                        showsSidebar: $showsChatSidebar,
+                        harness: harness,
+                        selectedTab: $selectedTab)
+        case .code:
+            CodeTabView(model: model,
+                        code: codeModel,
+                        harness: harness,
+                        selectedTab: $selectedTab)
+        case .harness:
+            HarnessTabView(model: harness) { workspace in
+                codeModel.setWorkspace(workspace)
+                codeModel.linkHarnessProject(harness.projectRoot)
+                codeModel.openBestPreview()
+                selectedTab = .code
             }
+        case .settings:
+            SettingsTabView(model: model, tools: tools)
         }
-    }
-
-    private var primaryContent: some View {
-        Group {
-            if model.requiresModelInstallation {
-                ModelInstallView(model: model)
-            } else {
-                conversationView
-            }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            StatusHUDView(
-                model: model,
-                showsSidebar: $showsSidebar,
-                clearsTrafficLights: !showsSidebar)
-        }
-    }
-
-    /// Chat transcript above, composer pinned below: the ordinary shape of a
-    /// chat window, and the reason the old floating-chrome measurement could
-    /// go away.
-    private var conversationView: some View {
-        VStack(spacing: 0) {
-            ChatTranscriptView(model: model)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            conversationChrome
-        }
-    }
-
-    private var conversationChrome: some View {
-        VStack(spacing: 10) {
-            ErrorBanner(model: model)
-            ModelActionBanner(model: model)
-            PromptComposerView(model: model)
-        }
-        .padding(.horizontal, 20)
-        .padding(.bottom, 16)
     }
 }

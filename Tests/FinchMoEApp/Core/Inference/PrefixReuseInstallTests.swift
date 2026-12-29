@@ -51,26 +51,31 @@ import FinchMoE
                         history: [AppChatTurn],
                         maxNewTokens: Int = 32,
                         maxContext: Int = 4_096,
-                        promptReuseEnabled: Bool = true) -> AppGenerationRequest {
+                        promptReuseEnabled: Bool = true,
+                        temperature: Float = 0,
+                        topK: Int? = nil,
+                        replyPagePosition: Int? = nil) -> AppGenerationRequest {
         AppGenerationRequest(modelDirectory: URL(fileURLWithPath: installPath),
                              prompt: prompt,
                              history: history,
                              maxNewTokens: maxNewTokens,
                              maxContextTokens: maxContext,
-                             temperature: 0,
-                             topK: nil,
-                             topP: nil,
+                             temperature: temperature,
+                             topK: topK,
+                             topP: temperature > 0 ? 0.95 : nil,
                              repetitionPenalty: 1,
-                             promptReuseEnabled: promptReuseEnabled)
+                             promptReuseEnabled: promptReuseEnabled,
+                             replyPagePosition: replyPagePosition)
     }
 
     static func load(_ client: RealInferenceClient,
-                     maxContext: Int = 4_096) async throws {
+                     maxContext: Int = 4_096,
+                     forceLogitsHead: Bool = false) async throws {
         try await client.ensureLoaded(
             modelDirectory: URL(fileURLWithPath: installPath),
             maxContextTokens: maxContext,
             options: AppRuntimeOptions(),
-            forceLogitsHead: false) { _ in }
+            forceLogitsHead: forceLogitsHead) { _ in }
     }
 
     @Test(.enabled(if: installExists), .timeLimit(.minutes(30)))
@@ -293,6 +298,241 @@ import FinchMoE
             print("soak note: resumed and re-rendered answers differ in wording "
                   + "(expected at this length)")
         }
+    }
+
+    /// Regenerate re-sends the identical prompt after dropping the answer the
+    /// user is replacing. The ladder point taken during the first prefill must
+    /// let the second run restore the state, skip all but the last page of
+    /// prompt, and still answer. The point's state is int8-coded, so this is
+    /// also the codec's end-to-end gate on a real install.
+    @Test(.enabled(if: installExists), .timeLimit(.minutes(30)))
+    func aRegeneratedReplyResumesFromTheLadderPoint() async throws {
+        let prompt = Self.filler.repeated(times: 3)
+            + "\n\nReply with the single word: ready"
+        let client = RealInferenceClient(promptReuseEnabled: true)
+        try await Self.load(client)
+        defer { Task { await client.unload() } }
+
+        let first = try await Self.runTurn(
+            client, request: Self.request(prompt: prompt, history: [],
+                                          maxNewTokens: 16))
+        let firstDiagnostics = try #require(first.diagnostics)
+        #expect(first.text.lowercased().contains("ready"),
+                "the cold answer must be sane before the resume can be judged: \(first.text.debugDescription)")
+
+        // The app's Regenerate re-asks the last question with the answer
+        // dropped, which renders the identical prompt again.
+        let again = try await Self.runTurn(
+            client, request: Self.request(prompt: prompt, history: [],
+                                          maxNewTokens: 16))
+        let diagnostics = try #require(again.diagnostics)
+        print("regenerate: prompt=\(diagnostics.promptTokenCount ?? -1) "
+              + "cached=\(diagnostics.cachedPromptTokens ?? -1) "
+              + "prefill=\(firstDiagnostics.prefillSeconds ?? -1)"
+              + "→\(diagnostics.prefillSeconds ?? -1)s "
+              + "text=\(again.text.debugDescription)")
+
+        // The point sits at the last whole page, so at most one page runs.
+        let promptTokens = try #require(diagnostics.promptTokenCount)
+        #expect((diagnostics.cachedPromptTokens ?? 0) > 0)
+        #expect((diagnostics.cachedPromptTokens ?? 0) >= promptTokens - 32)
+        #expect(again.text.lowercased().contains("ready"),
+                "the restored state must still answer: \(again.text.debugDescription)")
+
+        // The point exists to skip the history; assert a wide margin only —
+        // the observed ratio is printed above.
+        let reused = try #require(diagnostics.prefillSeconds)
+        let cold = try #require(firstDiagnostics.prefillSeconds)
+        #expect(reused * 2 < cold)
+    }
+
+    /// Phase 7's edit surfaces: an edited question and an edited reply both
+    /// leave the text before the edit untouched, so the ladder's earlier turn
+    /// point resumes behind the change instead of re-prefilling the history.
+    @Test(.enabled(if: installExists), .timeLimit(.minutes(30)))
+    func editedTurnsResumeFromAnEarlierPoint() async throws {
+        // Long enough for the turn-boundary point to exist (the 1,024-token
+        // floor): the feature targets exactly this regime.
+        let firstPrompt = Self.filler.repeated(times: 3)
+            + "\n\nReply with the single word: ready"
+        let client = RealInferenceClient(promptReuseEnabled: true)
+        try await Self.load(client)
+
+        // Two turns first, so the ladder holds an earlier point to fork from.
+        let first = try await Self.runTurn(
+            client, request: Self.request(prompt: firstPrompt, history: []))
+        _ = try await Self.runTurn(
+            client,
+            request: Self.request(prompt: "Reply with the single word: ok",
+                                  history: [
+                                      AppChatTurn(role: .user, text: firstPrompt),
+                                      AppChatTurn(role: .assistant, text: first.text),
+                                  ]))
+
+        // Edit the second question: the first prompt is untouched, so the
+        // point captured while prefilling it is a valid prefix.
+        let editedQuestion = try await Self.runTurn(
+            client,
+            request: Self.request(
+                prompt: "Reply with the single word: edited",
+                history: [
+                    AppChatTurn(role: .user, text: firstPrompt),
+                    AppChatTurn(role: .assistant, text: first.text),
+                ]))
+        let questionDiagnostics = try #require(editedQuestion.diagnostics)
+        print("edited question: prompt=\(questionDiagnostics.promptTokenCount ?? -1) "
+              + "cached=\(questionDiagnostics.cachedPromptTokens ?? -1) "
+              + "prefill=\(questionDiagnostics.prefillSeconds ?? -1)s "
+              + "text=\(editedQuestion.text.debugDescription)")
+        #expect((questionDiagnostics.cachedPromptTokens ?? 0) > 0,
+                "an edit after the unchanged history must resume from a point")
+
+        // Edit the reply and continue: the edited reply replaces the tail of
+        // the previous turn, and the points behind it still match.
+        let editedReply = try await Self.runTurn(
+            client,
+            request: Self.request(
+                prompt: AppModel.continueDirective,
+                history: [
+                    AppChatTurn(role: .user, text: firstPrompt),
+                    AppChatTurn(role: .assistant, text: first.text),
+                    AppChatTurn(role: .user,
+                                text: "Reply with the single word: ok"),
+                    AppChatTurn(role: .assistant, text: "The answer so far"),
+                ]))
+        let replyDiagnostics = try #require(editedReply.diagnostics)
+        print("edited reply: prompt=\(replyDiagnostics.promptTokenCount ?? -1) "
+              + "cached=\(replyDiagnostics.cachedPromptTokens ?? -1) "
+              + "prefill=\(replyDiagnostics.prefillSeconds ?? -1)s "
+              + "text=\(editedReply.text.debugDescription)")
+        #expect((replyDiagnostics.cachedPromptTokens ?? 0) > 0,
+                "continuing from an edited reply must resume from a point")
+        #expect(!editedReply.text.isEmpty)
+    }
+
+    /// Continue after a reply: the directive is a normal follow-up as far as
+    /// the session cache is concerned, so it must resume from the KV the reply
+    /// wrote and prefill only the directive's bridge tokens.
+    @Test(.enabled(if: installExists), .timeLimit(.minutes(30)))
+    func aContinuedReplyReusesTheReplysKV() async throws {
+        let prompt = Self.filler + "\n\nReply with the single word: ready"
+        let client = RealInferenceClient(promptReuseEnabled: true)
+        try await Self.load(client)
+        let first = try await Self.runTurn(
+            client, request: Self.request(prompt: prompt, history: [],
+                                          maxNewTokens: 8))
+        let firstDiagnostics = try #require(first.diagnostics)
+
+        // The exact history a Continue turn sends: the partial reply and the
+        // directive as the next user turn.
+        let continued = try await Self.runTurn(
+            client,
+            request: Self.request(
+                prompt: AppModel.continueDirective,
+                history: [
+                    AppChatTurn(role: .user, text: prompt),
+                    AppChatTurn(role: .assistant, text: first.text),
+                ]))
+        let diagnostics = try #require(continued.diagnostics)
+        print("continue: prompt=\(diagnostics.promptTokenCount ?? -1) "
+              + "cached=\(diagnostics.cachedPromptTokens ?? -1) "
+              + "prefill=\(diagnostics.prefillSeconds ?? -1)s "
+              + "text=\(continued.text.debugDescription)")
+        #expect((diagnostics.cachedPromptTokens ?? 0) > 0,
+                "Continue must resume from the reply's KV")
+        #expect((diagnostics.cachedPromptTokens ?? 0)
+                    >= (firstDiagnostics.promptTokenCount ?? 0),
+                "the whole prompt should be cached")
+        #expect(!continued.text.isEmpty)
+    }
+
+    /// Stop during a long prefill must leave the last checkpoint usable: the
+    /// retry of the same prompt resumes there instead of re-prefilling the
+    /// history. The chunked prefill checks cancellation between chunks, and a
+    /// cancelled generation keeps its captured points and the KV.
+    @Test(.enabled(if: installExists), .timeLimit(.minutes(30)))
+    func aCancelledPrefillLeavesAUsableCheckpoint() async throws {
+        let prompt = Self.filler.repeated(times: 9)
+            + "\n\nReply with the single word: ready"
+        let client = RealInferenceClient(promptReuseEnabled: true)
+        try await Self.load(client, maxContext: 8_192)
+        defer { Task { await client.unload() } }
+
+        var cancelled = false
+        do {
+            for try await event in client.generate(
+                Self.request(prompt: prompt, history: [], maxContext: 8_192)) {
+                if case .prefillProgress(let done, _, _, _) = event,
+                   done >= 4_096 {
+                    cancelled = true
+                    client.cancel()
+                }
+            }
+            Issue.record("the generation finished instead of being cancelled")
+        } catch {
+            // `AppInferenceError.cancelled` — the expected end of a Stop.
+        }
+        #expect(cancelled, "prefill never reported the 4,096-token mark")
+
+        let retry = try await Self.runTurn(
+            client, request: Self.request(prompt: prompt, history: [],
+                                          maxContext: 8_192))
+        let diagnostics = try #require(retry.diagnostics)
+        print("cancelled prefill retry: prompt=\(diagnostics.promptTokenCount ?? -1) "
+              + "cached=\(diagnostics.cachedPromptTokens ?? -1) "
+              + "prefill=\(diagnostics.prefillSeconds ?? -1)s "
+              + "text=\(retry.text.debugDescription)")
+        #expect((diagnostics.cachedPromptTokens ?? 0) >= 4_096,
+                "the retry must resume from a checkpoint, not start over")
+        #expect(retry.text.lowercased().contains("ready"),
+                "the resumed retry must still answer: \(retry.text.debugDescription)")
+    }
+
+    /// The app half of the mid-reply regenerate: a sampling turn captures
+    /// reply pages during decode, and a fork from one of them reports the
+    /// whole prefix as cached and spends no time in prefill. The saved logits
+    /// row is what makes that possible: the engine samples it instead of
+    /// running a forward for the page's next token.
+    @Test(.enabled(if: installExists), .timeLimit(.minutes(30)))
+    func aMidReplyForkResumesFromAReplayPageWithoutPrefill() async throws {
+        let client = RealInferenceClient(promptReuseEnabled: true)
+        try await Self.load(client, maxContext: 4_096, forceLogitsHead: true)
+        defer { Task { await client.unload() } }
+
+        let turn = try await Self.runTurn(
+            client,
+            request: Self.request(
+                prompt: "Count from 1 to 100, separated by commas.",
+                history: [], maxNewTokens: 80,
+                temperature: 0.2, topK: 64))
+        let pages = client.replyPages
+        let page = try #require(pages.pages.last,
+                                "an 80-token reply must capture a page")
+        let prefix = String(turn.text.prefix(page.textLength))
+        try #require(!prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                     "the page must sit after visible reply text")
+
+        let fork = try await Self.runTurn(
+            client,
+            request: Self.request(
+                prompt: prefix, history: [], maxNewTokens: 16,
+                temperature: 0.2, topK: 64,
+                replyPagePosition: page.position))
+        let diagnostics = try #require(fork.diagnostics)
+        print("reply fork: position=\(page.position) "
+              + "replyTokens=\(page.replyTokenOffset) "
+              + "prefixChars=\(prefix.count) "
+              + "| prompt=\(diagnostics.promptTokenCount ?? -1) "
+              + "cached=\(diagnostics.cachedPromptTokens ?? -1) "
+              + "prefill=\(diagnostics.prefillSeconds ?? -1)s "
+              + "text=\(fork.text.prefix(40).debugDescription)")
+        #expect(diagnostics.promptTokenCount == page.position,
+                "the fork's prompt is the exact stream the page was captured on")
+        #expect(diagnostics.cachedPromptTokens == page.position,
+                "the fork's whole prompt is cached")
+        #expect((diagnostics.prefillSeconds ?? 1) < 0.5,
+                "a reply-page fork must not prefill")
+        #expect(!fork.text.isEmpty)
     }
 }
 

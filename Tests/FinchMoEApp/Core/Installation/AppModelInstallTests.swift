@@ -90,6 +90,43 @@ import FinchMoERepackCore
     #expect(descriptor.requiredFreeBytes == 15_432_772_572)
   }
 
+  /// The Gemma vision row. It shares the text row's source hash, identifies by
+  /// the manifest's `vision/` file set, and downloads the published `.finch`
+  /// whose vision payload (1,140,973,024 bytes) plus the two config sidecars
+  /// is carried alongside the text install.
+  @MainActor
+  @Test func gemmaVisionDescriptorMatchesPinnedAudit() {
+    let descriptor = AppModelInstallDescriptor.gemma4_vision
+    #expect(descriptor.displayName == "Gemma 4 26B-A4B IT 4-bit (Vision)")
+    #expect(descriptor.shortName == "Gemma 4 26B Vision")
+    #expect(descriptor.repoID == "mlx-community/gemma-4-26b-a4b-it-4bit")
+    #expect(descriptor.revision
+              == "0d77464eeb233a2da68ebf9d7dc4edaac7db956d")
+    #expect(descriptor.sourceIndexSHA256
+              == "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13")
+    #expect(descriptor.weightsSHA256 == nil)
+    #expect(descriptor.routedExpertBits == 4)
+    #expect(descriptor.requiresVision)
+    #expect(descriptor.architecture == .gemma4_26B_A4B)
+    #expect(descriptor.approximateDownloadBytes == 15_432_894_586)
+    #expect(descriptor.installedBytes == 15_432_909_481)
+    #expect(descriptor.rangeStagingBytes == 0)
+    #expect(descriptor.reserveBytes == 1_073_741_824)
+    #expect(descriptor.supportsRemoteInstall)
+    #expect(descriptor.requiredFreeBytes
+              == 15_432_909_481 + 1_073_741_824)
+    guard case .finchDistribution(let distribution) = descriptor.installRoute else {
+      Issue.record("Gemma vision should install from its published distribution")
+      return
+    }
+    #expect(distribution.repoID
+              == "haihengh/gemma-4-26B-A4B-it-finch-4bit-vision")
+    #expect(distribution.revision
+              == "d7be338c465911b98115c35cf84caecd1dbcbbc0")
+    #expect(distribution.approximateDownloadBytes == 15_432_894_586)
+    #expect(distribution.installedBytes == 15_432_909_481)
+  }
+
   @MainActor
   @Test func qwenInstallProbesCompleteAndSelectsQwenDescriptor() throws {
     let directory = try makeCompleteModelInstall(
@@ -166,6 +203,29 @@ import FinchMoERepackCore
   /// a vision label.
   @MainActor
   @Test func visionDescriptorsMatchPinnedAudit() {
+    let q36Four = AppModelInstallDescriptor.qwen3_6_4bit_vision
+    #expect(q36Four.displayName == "Qwen 3.6 35B-A3B 4-bit (Vision)")
+    #expect(q36Four.shortName == "Qwen 3.6 4-bit Vision")
+    #expect(q36Four.repoID == "Qwen/Qwen3.6-35B-A3B")
+    #expect(q36Four.sourceIndexSHA256
+              == AppModelInstallDescriptor.qwen3_6.sourceIndexSHA256)
+    #expect(q36Four.weightsSHA256
+              == AppModelInstallDescriptor.qwen3_6.weightsSHA256)
+    #expect(q36Four.routedExpertBits == 4)
+    #expect(q36Four.requiresVision)
+    #expect(q36Four.architecture == .qwen3_6_35B_A3B)
+    #expect(q36Four.installedBytes == 20_952_723_294)
+    #expect(q36Four.requiredFreeBytes == 20_952_723_294 + 1_073_741_824)
+    guard case .finchDistribution(let q36FourDistribution) = q36Four.installRoute else {
+      Issue.record("the 3.6 4-bit vision row must download its vision distribution")
+      return
+    }
+    #expect(q36FourDistribution.repoID
+              == "haihengh/Qwen3.6-35B-A3B-finch-4bit-vision")
+    #expect(q36FourDistribution.revision
+              == "c3c18d644fe58e5296d05bf5ec40e7648fb8a940")
+    #expect(q36FourDistribution.approximateDownloadBytes == 20_952_704_434)
+
     let q36 = AppModelInstallDescriptor.qwen3_6_3bit_vision
     #expect(q36.displayName == "Qwen 3.6 35B-A3B 3-bit (Vision)")
     #expect(q36.shortName == "Qwen 3.6 3-bit Vision")
@@ -227,6 +287,14 @@ import FinchMoERepackCore
                     revision: String,
                     payload: UInt64,
                     installed: UInt64)] = [
+      (.gemma4_vision,
+       "haihengh/gemma-4-26B-A4B-it-finch-4bit-vision",
+       "d7be338c465911b98115c35cf84caecd1dbcbbc0",
+       15_432_894_586, 15_432_909_481),
+      (.qwen3_6_4bit_vision,
+       "haihengh/Qwen3.6-35B-A3B-finch-4bit-vision",
+       "c3c18d644fe58e5296d05bf5ec40e7648fb8a940",
+       20_952_704_434, 20_952_723_294),
       (.qwen3_6_3bit_vision,
        "haihengh/Qwen3.6-35B-A3B-finch-3bit-vision",
        "5208d13622f30566bb8b12183d161e8cecdb81e5",
@@ -272,13 +340,16 @@ import FinchMoERepackCore
        "e27a5361544c5902f3e46c2220d961c16164ef96",
        74_701_629_113, 74_701_690_351),
     ]
+    // Every vision row must download its own distribution, so the picker
+    // cannot silently install text-only bytes under a vision label.
     #expect(expected.count == AppModelChoice.allCases.filter {
       $0.descriptor.requiresVision
     }.count, "a vision row is missing its distribution pin")
     for row in expected {
       #expect(row.descriptor.requiresVision)
       #expect(row.descriptor.architecture.isQwen3_6
-                || row.descriptor.architecture.isQwen3_8)
+                || row.descriptor.architecture.isQwen3_8
+                || row.descriptor.architecture.isGemma4)
       #expect(row.descriptor.installedBytes == row.installed)
       guard case .finchDistribution(let distribution) = row.descriptor.installRoute else {
         Issue.record("\(row.descriptor.displayName) has no published distribution")
@@ -493,6 +564,15 @@ import FinchMoERepackCore
                 "\(descriptor.displayName) quotes a payload its distribution does not")
         #expect(descriptor.reserveBytes == 1_073_741_824,
                 "\(descriptor.displayName) downloads but holds back no reserve")
+      } else if descriptor.installRoute == .repackUpstream {
+        // The Gemma text row streams its source checkpoint and stages ranges;
+        // it has no published `.finch` to quote.
+        #expect(descriptor.approximateDownloadBytes > 0,
+                "\(descriptor.displayName) repacks upstream but quotes no download size")
+        #expect(descriptor.rangeStagingBytes == UInt64(RemoteChunkPolicy.defaultBytes),
+                "\(descriptor.displayName) repacks upstream with the wrong staging size")
+        #expect(descriptor.reserveBytes == 1_073_741_824,
+                "\(descriptor.displayName) repacks upstream but holds back no reserve")
       } else {
         #expect(descriptor.approximateDownloadBytes == 0,
                 "\(descriptor.displayName) has no distribution but quotes a download size")

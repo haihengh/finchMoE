@@ -10,31 +10,20 @@ public final class AppModel {
         case running
     }
 
-    public enum LocalServerState: Equatable {
-        case stopped
-        case starting
-        case running(URL)
-        case failed(String)
-
-        public var isRunning: Bool {
-            if case .running = self { return true }
-            return false
-        }
-
-        public var isActive: Bool {
-            switch self {
-            case .starting, .running: return true
-            case .stopped, .failed: return false
-            }
-        }
-    }
-
     public var modelPathText: String
     public private(set) var selectedModelChoice: AppModelChoice?
+    /// A user-chosen parent folder for preset downloads. nil means the app's
+    /// default model folder. The selected model may still live elsewhere (a
+    /// local directory pick); `isLocalModelSelection` records that case.
+    public private(set) var customModelDownloadRoot: URL?
+    public private(set) var isLocalModelSelection = false
     public var promptText: String = ""
     /// Images attached to the draft. Cleared when the message is sent (with
     /// the prompt) or when the model changes.
     public var pendingImages: [AppPendingImage] = []
+    /// Text documents attached to the draft. Cleared with `pendingImages`.
+    /// The extracted text travels with the sent turn so later turns replay it.
+    public var pendingDocuments: [AppPendingDocument] = []
     // `internal(set)` rather than `private(set)`: the chat layer lives in
     // `AppModel+Chat.swift`, and `private` setters are only visible inside the
     // file that declares them. Still hidden from the SwiftUI target, which is
@@ -62,10 +51,6 @@ public final class AppModel {
     public internal(set) var activeSessionID: UUID = UUID()
     public var diagnostics: AppDiagnostics?
     public var error: AppInferenceError?
-    public var localServerPort: Int = 8080
-    public var localServerModelID: String = "finchmoe-local"
-    public private(set) var localServerState: LocalServerState = .stopped
-    public private(set) var localServerLog: String = ""
     public var installState: AppModelInstallState = .idle
     public private(set) var installETAPresentation: DownloadETAPresentation = .hidden
     public private(set) var installETAText: String?
@@ -84,17 +69,36 @@ public final class AppModel {
     public private(set) var livePrefillDone: Int = 0
     public private(set) var livePrefillTotal: Int = 0
     public private(set) var livePrefillCached: Int = 0
+    public private(set) var livePrefillElapsedSeconds: Double = 0
+    public private(set) var livePrefillTokensPerSecond: Double = 0
     public private(set) var liveMemoryBytes: UInt64?
     public private(set) var isCancellationPending: Bool = false
 
     private let client: any AppInferenceClient
+    /// Apple's own engine, used when the AFM picker row is selected. The
+    /// OS owns the model; this client only bridges the app's chat protocol.
+    private let afmClient = AFMInferenceClient()
+    private var activeClient: any AppInferenceClient {
+        isAppleEngine ? afmClient : client
+    }
+    /// The reply pages the active client captured in the last generation:
+    /// checkpoints inside the reply, which a mid-reply regenerate can resume
+    /// without prefilling. Empty for clients and runs that cannot capture.
+    public var availableReplyPages: AppReplyPages {
+        (activeClient as? any AppInferenceReplyPaging)?.replyPages ?? .empty
+    }
+    /// A regenerate from inside the last reply, staged by
+    /// `regenerateLastReply(fromPage:)` and consumed by the next `run()`.
+    var pendingReplyFork: ReplyFork?
+
+    struct ReplyFork {
+        var position: Int
+        var prefixText: String
+    }
     private var installer: any AppModelInstallerClient
     private var runTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
-    #if canImport(AppKit)
-    private var localServerProcess: Process?
-    #endif
     private var unloadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
     private var unloadGeneration: UInt64 = 0
@@ -104,6 +108,7 @@ public final class AppModel {
     private var hasHandledTerminalEvent = false
     private let memorySampler: AppMemorySampler
     private let settingsPersistenceEnabled: Bool
+    private let persistsModelSelection: Bool
     /// nil disables chat persistence, which is what the tests want: a unit
     /// test must not read or write the developer's real chat history.
     let chatStore: ChatSessionFileStore?
@@ -129,22 +134,47 @@ public final class AppModel {
                 memorySampler: AppMemorySampler = AppMemorySampler(),
                 settingsPersistenceEnabled: Bool = false,
                 chatStore: ChatSessionFileStore? = nil) {
-        let directory = (modelDirectory ?? AppModelLocation.defaultURL()).standardizedFileURL
+        // A caller that supplies an explicit directory owns the selection;
+        // only the app shell (which passes no directory) reopens the last
+        // model and download folder the user chose.
+        let restoredSelection = settingsPersistenceEnabled && modelDirectory == nil
+            ? AppModelSelectionStore.load()
+            : nil
+        let directory: URL
+        if let modelDirectory {
+            directory = modelDirectory.standardizedFileURL
+        } else if let restoredSelection {
+            directory = URL(fileURLWithPath: restoredSelection.path,
+                            isDirectory: true).standardizedFileURL
+        } else {
+            directory = AppModelLocation.defaultURL().standardizedFileURL
+        }
         // The descriptor must key off the directory's checkpoint (Qwen or
         // Gemma), because it drives the probe, the install UI, and the
         // installer. A fresh app-owned destination has no manifest yet, so it
-        // takes the app's default row (Qwen 3.6 3-bit) instead of Gemma; every
-        // other destination keeps the probe's own fallback.
+        // takes the restored preset, the app's default row (Qwen 3.6 3-bit),
+        // or the probe's own fallback.
         let descriptor = AppModelInstallationProbe.matchingDescriptor(
             at: directory,
-            missingManifestFallback: AppModelLocation.defaultDescriptor(for: directory)
+            missingManifestFallback: restoredSelection?.choice?.descriptor
+                ?? AppModelLocation.defaultDescriptor(for: directory)
                 ?? .default)
         let installETAClock = SuspendingClock()
+        let settingsExisted = settingsPersistenceEnabled
+            && FileManager.default.fileExists(
+                atPath: MacAppSettingsFileStore.fileURL(forModelDirectory: directory).path)
         let settings = settingsPersistenceEnabled
             ? MacAppSettingsFileStore.loadOrCreate(forModelDirectory: directory)
             : MacAppSettings()
         self.modelPathText = directory.path
+        let restoredIsLocal = restoredSelection?.isLocal == true
         self.selectedModelChoice = Self.modelChoice(for: directory, descriptor: descriptor)
+            ?? restoredSelection?.choice
+            ?? (restoredIsLocal ? nil : Self.fallbackChoice(for: descriptor))
+        self.customModelDownloadRoot = restoredSelection?.customDownloadRoot.map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        self.isLocalModelSelection = restoredSelection?.isLocal ?? false
         // A setting saved before int8 KV became model-gated (or copied from a
         // 3.6 install) must not reach the runner on a model that cannot serve
         // it: the runner traps on int8 + Qwen 3.8, which leaves FP16 as the
@@ -160,6 +190,14 @@ public final class AppModel {
            let replacement = AppRuntimeOptions.allowedSlotCounts.first(
                where: { $0 >= minimumSlots }) {
             runtimeOptions.expertCacheSlots = replacement
+        }
+        // A fresh settings file starts on the host-appropriate prefill chunk.
+        // Existing files are never rewritten here: a user who chose 1,024 on a
+        // 36 GB Mac keeps it, and the picker still offers 4,096.
+        if settingsPersistenceEnabled && !settingsExisted {
+            runtimeOptions.prefillChunkTokens =
+                AppRuntimeOptions.recommendedPrefillChunkTokens(
+                    for: descriptor.architecture)
         }
         self.runtimeOptions = runtimeOptions
         self.maxContextTokens = settings.contextTokens
@@ -177,24 +215,39 @@ public final class AppModel {
         self.installer = installer ?? Self.makeInstaller(descriptor: descriptor)
         self.memorySampler = memorySampler
         self.settingsPersistenceEnabled = settingsPersistenceEnabled
+        self.persistsModelSelection = settingsPersistenceEnabled
+            && modelDirectory == nil
         self.chatStore = chatStore
         self.installETAClock = installETAClock
         self.installETAOrigin = installETAClock.now
         restoreChatSessions()
         refreshInstallReadiness()
+        if settingsPersistenceEnabled && !settingsExisted {
+            persistSettings()
+        }
     }
 
     public var isRunning: Bool { runState == .running }
 
-    public var isModelAvailable: Bool { loadState.isReady }
+    /// True while the selected row is Apple's Foundation Models engine
+    /// rather than a FinchMoE install: no directory, no load, no FinchMoE
+    /// runtime; inference goes through `AFMInferenceClient`.
+    public var isAppleEngine: Bool { selectedModelChoice == .afm }
+    /// True while the Code tab owns the single inference client. Chat and
+    /// Code are mutually exclusive even though their transcripts are separate.
+    public private(set) var externalRunActive = false
+    public var isAnyRunActive: Bool { isRunning || externalRunActive }
+
+    public var isModelAvailable: Bool { isAppleEngine || loadState.isReady }
 
     public var hasStaleLoadedRuntime: Bool {
-        guard loadState.isReady, let loadedRuntimeKey else { return false }
+        guard !isAppleEngine, loadState.isReady, let loadedRuntimeKey else { return false }
         return loadedRuntimeKey != currentRuntimeKey
     }
 
     public var canLoadModel: Bool {
-        isModelInstalled && !isRunning && (loadState == .notLoaded || loadState.isFailed)
+        !isAppleEngine && isModelInstalled && !isAnyRunActive
+            && (loadState == .notLoaded || loadState.isFailed)
     }
 
     public var canCancelLoad: Bool {
@@ -203,14 +256,17 @@ public final class AppModel {
     }
 
     public var canReloadModel: Bool {
-        isModelInstalled && !isRunning && loadState.isReady && hasStaleLoadedRuntime
+        !isAppleEngine && isModelInstalled && !isAnyRunActive
+            && loadState.isReady && hasStaleLoadedRuntime
     }
 
     public var canUnloadModel: Bool {
-        isModelInstalled && !isRunning && loadState.isReady
+        !isAppleEngine && isModelInstalled && !isAnyRunActive && loadState.isReady
     }
 
-    public var isModelInstalled: Bool { installationStatus == .complete }
+    public var isModelInstalled: Bool {
+        isAppleEngine || installationStatus == .complete
+    }
 
     public var requiresModelInstallation: Bool { !isModelInstalled }
 
@@ -223,16 +279,21 @@ public final class AppModel {
     }
 
     /// The context actually loaded and requested. The picker keeps the user's
-    /// persisted choice; this is the value the runner is built with.
+    /// persisted choice; this is the value the runner is built with. The
+    /// device cap no longer clamps here — the inspector warns when the
+    /// selection exceeds it instead of silently shrinking it.
     public var effectiveMaxContextTokens: Int {
-        min(maxContextTokens, memoryCap?.contextTokens ?? Int.max)
+        maxContextTokens
     }
 
     /// The cache sizes the current model can actually use. Qwen 3.8 routes
     /// to ten experts per token, and a layer's cache must hold at least
-    /// top-k; offering the 8-slot choice there would trap the decoder.
+    /// top-k; offering the 8-slot choice there would trap the decoder. The
+    /// 256-slot resident mode is only offered where its ~17 GB fits (see
+    /// `AppRuntimeOptions.offeredExpertCacheSlots`).
     public var allowedExpertCacheSlots: [Int] {
-        var slots = AppRuntimeOptions.allowedSlotCounts.filter {
+        var slots = AppRuntimeOptions.offeredExpertCacheSlots(
+            for: installDescriptor.architecture).filter {
             $0 >= installDescriptor.architecture.topKExperts
         }
         if let memoryCap {
@@ -241,14 +302,19 @@ public final class AppModel {
         return slots
     }
 
-    /// Context choices that fit the current model on this device.
+    /// Context choices the model can select: the full range through 256K for
+    /// every model. The device memory cap no longer hides options — the
+    /// inspector warns instead, and a selection the device cannot hold is
+    /// the user's call.
     public var allowedContextLengths: [AppContextLengthOption] {
-        let maximum = memoryCap?.contextTokens ?? Int.max
-        return AppContextLengthOption.allCases.filter { $0.tokens <= maximum }
+        AppContextLengthOption.allCases
     }
 
     public var allowedPrefillChunkTokens: [Int] {
-        let maximum = memoryCap?.prefillChunkTokens ?? Int.max
+        let maximum = min(
+            AppRuntimeOptions.maximumPrefillChunkTokens(
+                for: installDescriptor.architecture),
+            memoryCap?.prefillChunkTokens ?? Int.max)
         return AppRuntimeOptions.allowedPrefillChunkTokens.filter { $0 <= maximum }
     }
 
@@ -262,16 +328,28 @@ public final class AppModel {
             where: { $0 >= installDescriptor.architecture.topKExperts }) {
             options.expertCacheSlots = max(options.expertCacheSlots, minimumSlots)
         }
+        let maximumChunk = min(
+            AppRuntimeOptions.maximumPrefillChunkTokens(
+                for: installDescriptor.architecture),
+            memoryCap?.prefillChunkTokens ?? Int.max)
+        options.prefillChunkTokens = min(options.prefillChunkTokens, maximumChunk)
+        // A persisted resident-mode choice must not reach a host or model that
+        // cannot hold it; the runner preconditions on the allowed set, and the
+        // ~17 GB of slots would be the wrong default anyway.
+        options.expertCacheSlots = min(
+            options.expertCacheSlots,
+            AppRuntimeOptions.maximumExpertCacheSlots(
+                for: installDescriptor.architecture))
         if let memoryCap {
             options.expertCacheSlots = min(options.expertCacheSlots,
                                            memoryCap.expertCacheSlots)
-            options.prefillChunkTokens = min(options.prefillChunkTokens,
-                                             memoryCap.prefillChunkTokens)
         }
         return options
     }
 
-    public var modelChoices: [AppModelChoice] { AppModelChoice.allCases }
+    /// The picker list, grouped by technology family with vision rows above
+    /// their text siblings (see `AppModelChoice.pickerOrdered`).
+    public var modelChoices: [AppModelChoice] { AppModelChoice.pickerOrdered }
 
     public var packageRootURL: URL? { AppModelLocation.packageRootURL() }
 
@@ -348,26 +426,45 @@ public final class AppModel {
         }
     }
 
+    /// The runtime gates a reply-page fork shares with an ordinary run. A
+    /// fork does not read the composer: its prompt is the reply text before
+    /// the page, so the typed-prompt requirement in `canRun` does not apply.
+    var canRunReplyFork: Bool {
+        !isRunning && !externalRunActive
+            && isModelAvailable && !loadState.isLoading
+            && !hasStaleLoadedRuntime
+    }
+
     public var canRun: Bool {
         let hasText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasImages = !pendingImages.isEmpty
-        return !isRunning && isModelAvailable && !loadState.isLoading
+        let hasDocuments = !pendingDocuments.isEmpty
+        return !isRunning && !externalRunActive
+            && isModelAvailable && !loadState.isLoading
             && !hasStaleLoadedRuntime
-            && (hasText || hasImages)
+            && (hasText || hasImages || hasDocuments)
             && (!hasImages || supportsVision)
     }
 
     /// The selected install is one of the vision builds and is complete.
     public var supportsVision: Bool {
-        isModelInstalled
+        !isAppleEngine
+            && isModelInstalled
             && installDescriptor.requiresVision
             && (installDescriptor.architecture.isQwen3_6
-                || installDescriptor.architecture.isQwen3_8)
+                || installDescriptor.architecture.isQwen3_8
+                || installDescriptor.architecture.isGemma4)
     }
 
     /// Attaching is offered only where the runtime can consume the image.
     public var canAttachImage: Bool {
         supportsVision && !isRunning && !loadState.isLoading
+    }
+
+    /// Document attachments: unavailable on the Apple engine, whose input
+    /// is the composed prompt text only.
+    public var canAttachDocuments: Bool {
+        !isAppleEngine && !isRunning && !loadState.isLoading
     }
 
     public func addPendingImages(_ images: [AppPendingImage]) {
@@ -385,26 +482,44 @@ public final class AppModel {
         pendingImages.removeAll()
     }
 
-    public var canCancel: Bool { isRunning && !isCancellationPending }
-
-    /// The local OpenAI-compatible server is a sibling process the app spawns,
-    /// which is a mechanism that exists on macOS only. Every platform can ask;
-    /// only macOS can start it.
-    public static var localServerIsSupported: Bool {
-        #if canImport(AppKit)
-        true
-        #else
-        false
-        #endif
+    /// Characters of already-attached documents (truncated text as stored).
+    public var pendingDocumentCharacters: Int {
+        pendingDocuments.reduce(0) { $0 + $1.text.count }
     }
 
-    public var canStartLocalServer: Bool {
-        Self.localServerIsSupported
-            && isModelInstalled && !isRunning && !loadState.isLoading && !localServerState.isActive
-            && (1...65_535).contains(localServerPort)
+    /// How much extracted document text this turn may carry.
+    ///
+    /// Two characters per context token is deliberately conservative: the
+    /// actual ratio is language-dependent, and the prompt, conversation
+    /// history and the answer all need room beside the document. A 4K model
+    /// therefore accepts roughly two thousand tokens of document text; the
+    /// user can raise the context length for larger imports.
+    public var documentCharacterBudget: Int {
+        max(2_000, min(effectiveMaxContextTokens * 2, 400_000))
     }
 
-    public var canStopLocalServer: Bool { localServerState.isActive }
+    /// Budget left after the draft prompt and already-attached documents.
+    /// The importer truncates to this, and reports the cut on the chip.
+    public var remainingDocumentBudget: Int {
+        max(0, documentCharacterBudget - promptText.count - pendingDocumentCharacters)
+    }
+
+    public func addPendingDocuments(_ documents: [AppPendingDocument]) {
+        guard canAttachDocuments else { return }
+        pendingDocuments.append(contentsOf: documents)
+    }
+
+    public func removePendingDocument(id: UUID) {
+        pendingDocuments.removeAll { $0.id == id }
+    }
+
+    public func clearPendingDocuments() {
+        pendingDocuments.removeAll()
+    }
+
+    public var canCancel: Bool {
+        (isRunning || externalRunActive) && !isCancellationPending
+    }
 
     public var hasOutputTranscript: Bool {
         !outputPromptText.isEmpty || !outputText.isEmpty
@@ -486,10 +601,24 @@ public final class AppModel {
         // A checkout resolves rows against `models/`; an app bundle (iOS) has
         // no checkout, so the row resolves to the app-owned Models directory.
         // Gating on `packageRootURL` here is what made every iOS selection a
-        // silent no-op.
-        setModelURL(
-            AppModelLocation.installURL(for: choice, packageRoot: packageRootURL),
-            descriptor: choice.descriptor)
+        // silent no-op. A user-chosen download root overrides the destination.
+        let root = customModelDownloadRoot
+            ?? Self.defaultDownloadRoot(for: choice, packageRoot: packageRootURL)
+        let destination = root.appendingPathComponent(choice.installName,
+                                                      isDirectory: true)
+        setModelURL(destination,
+                    descriptor: choice.descriptor,
+                    choice: choice,
+                    downloadRoot: root,
+                    isLocal: false)
+    }
+
+    private static func defaultDownloadRoot(
+        for choice: AppModelChoice,
+        packageRoot: URL?
+    ) -> URL {
+        AppModelLocation.installURL(for: choice, packageRoot: packageRoot)
+            .deletingLastPathComponent()
     }
 
     /// Points the app at an existing `.finch` directory chosen by the user.
@@ -508,7 +637,12 @@ public final class AppModel {
             return
         }
         modelSelectionError = nil
-        setModelURL(url, descriptor: AppModelInstallationProbe.matchingDescriptor(at: url))
+        let descriptor = AppModelInstallationProbe.matchingDescriptor(at: url)
+        setModelURL(url,
+                    descriptor: descriptor,
+                    choice: Self.modelChoice(for: url, descriptor: descriptor),
+                    downloadRoot: customModelDownloadRoot,
+                    isLocal: true)
     }
 
     /// Reports a picker failure (the file importer's own error) in the same
@@ -517,17 +651,42 @@ public final class AppModel {
         modelSelectionError = message
     }
 
-    private func setModelURL(_ url: URL, descriptor: AppModelInstallDescriptor) {
-        guard !isRunning else { return }
+    public func clearModelSelectionError() {
+        modelSelectionError = nil
+    }
+
+    private func setModelURL(_ url: URL,
+                             descriptor: AppModelInstallDescriptor,
+                             choice: AppModelChoice?,
+                             downloadRoot: URL?,
+                             isLocal: Bool) {
+        guard !isAnyRunActive else {
+            reportModelSelectionError(
+                "Stop the current generation before switching models.")
+            return
+        }
         modelSelectionError = nil
         let path = url.standardizedFileURL.path
-        let newChoice = Self.modelChoice(for: url, descriptor: descriptor)
-        guard path != modelPathText || descriptor != installer.descriptor else { return }
+        let newChoice = choice
+            ?? Self.modelChoice(for: url, descriptor: descriptor)
+            ?? (isLocal ? nil : Self.fallbackChoice(for: descriptor))
+        let rootChanged = downloadRoot != customModelDownloadRoot
+            || isLocal != isLocalModelSelection
+        guard path != modelPathText || descriptor != installer.descriptor else {
+            if rootChanged {
+                customModelDownloadRoot = downloadRoot
+                isLocalModelSelection = isLocal
+                persistModelSelection()
+            }
+            return
+        }
 
-        stopLocalServer()
         pendingImages.removeAll()
+        pendingDocuments.removeAll()
         modelPathText = path
         selectedModelChoice = newChoice
+        customModelDownloadRoot = downloadRoot
+        isLocalModelSelection = isLocal
         installer.cancel()
         installer = Self.makeInstaller(descriptor: descriptor)
         applyPersistedSettings(
@@ -554,6 +713,7 @@ public final class AppModel {
         installationStatus = AppModelInstallationProbe.status(
             at: URL(fileURLWithPath: path), descriptor: descriptor)
         refreshInstallReadiness()
+        persistModelSelection()
 
         if let lifecycle = client as? AppModelLifecycleClient {
             unloadGeneration &+= 1
@@ -565,6 +725,94 @@ public final class AppModel {
             unloadTask = task
         }
     }
+
+    private func persistModelSelection() {
+        guard persistsModelSelection else { return }
+        #if !canImport(AppKit)
+        // A document-picker directory on iOS is only reachable through its
+        // security scope; do not reopen a path the next launch cannot access.
+        if isLocalModelSelection { return }
+        #endif
+        AppModelSelectionStore.save(AppModelSelectionSnapshot(
+            path: modelPathText,
+            choice: selectedModelChoice,
+            customDownloadRoot: customModelDownloadRoot?.path,
+            isLocal: isLocalModelSelection))
+    }
+
+    // MARK: - Model location choices
+
+    public var canSelectModel: Bool {
+        !isAnyRunActive && !isInstallingModel
+    }
+
+    /// The parent folder preset downloads use, or nil for a local-directory
+    /// selection that is not a preset.
+    public var modelDownloadRoot: URL? {
+        guard !isLocalModelSelection else { return nil }
+        if let customModelDownloadRoot { return customModelDownloadRoot }
+        guard let choice = selectedModelChoice else { return nil }
+        return Self.defaultDownloadRoot(for: choice, packageRoot: packageRootURL)
+    }
+
+    public var modelDownloadRootText: String? { modelDownloadRoot?.path }
+
+    public var canChangeModelDownload: Bool {
+        canSelectModel && !isLocalModelSelection && selectedModelChoice != nil
+    }
+
+    /// Points future preset downloads at a new parent folder and moves the
+    /// current preset selection there (offering Download or Load for whatever
+    /// already exists at the destination).
+    public func setModelDownloadFolder(_ folder: URL) {
+        guard !isAnyRunActive, !isInstallingModel else { return }
+        guard !isLocalModelSelection, let choice = selectedModelChoice else {
+            reportModelSelectionError(
+                "Select a downloadable model preset before changing the download folder.")
+            return
+        }
+        let root = folder.standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path,
+                                             isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            reportModelSelectionError("That download location is not a folder.")
+            return
+        }
+        guard FileManager.default.isWritableFile(atPath: root.path) else {
+            reportModelSelectionError("That download location is not writable.")
+            return
+        }
+        customModelDownloadRoot = root
+        setModelChoice(choice)
+    }
+
+    public func useDefaultModelDownloadFolder() {
+        guard !isAnyRunActive, !isInstallingModel else { return }
+        guard !isLocalModelSelection, let choice = selectedModelChoice else {
+            reportModelSelectionError(
+                "Select a downloadable model preset before changing the download folder.")
+            return
+        }
+        customModelDownloadRoot = nil
+        setModelChoice(choice)
+    }
+
+    public func installLocation(for choice: AppModelChoice) -> URL {
+        let root = customModelDownloadRoot
+            ?? Self.defaultDownloadRoot(for: choice, packageRoot: packageRootURL)
+        return root.appendingPathComponent(choice.installName, isDirectory: true)
+            .standardizedFileURL
+    }
+
+    public func installStatus(
+        for choice: AppModelChoice
+    ) -> AppModelInstallationStatus {
+        AppModelInstallationProbe.status(
+            at: installLocation(for: choice),
+            descriptor: choice.descriptor)
+    }
+
 
     public func loadModel() {
         guard canLoadModel else { return }
@@ -673,83 +921,6 @@ public final class AppModel {
             self.loadState = .notLoaded
             self.clearUnloadTask(generation: generation)
         }
-    }
-
-    public func startLocalServer() {
-        guard canStartLocalServer else { return }
-        stopLocalServer()
-        localServerState = .starting
-        localServerLog = "Starting server..."
-
-        #if canImport(AppKit)
-        guard let executable = Self.localServerExecutableURL() else {
-            localServerState = .failed("FinchMoEServer executable was not found. Build the FinchMoEServer product first.")
-            return
-        }
-
-        let process = Process()
-        let outputPipe = Pipe()
-        process.executableURL = executable
-        process.arguments = [
-            "--model", URL(fileURLWithPath: modelPathText).standardizedFileURL.path,
-            "--port", "\(localServerPort)",
-            "--model-id", localServerModelID.isEmpty ? installDescriptor.shortName : localServerModelID,
-            "--max-context", "\(effectiveMaxContextTokens)",
-            "--verify", effectiveRuntimeOptions.modelVerification.rawValue,
-        ]
-        process.standardOutput = outputPipe
-        process.standardError = outputPipe
-        process.terminationHandler = { [weak self] process in
-            Task { @MainActor in
-                guard let self, self.localServerProcess === process else { return }
-                self.localServerProcess = nil
-                if process.terminationStatus == 0 {
-                    self.localServerState = .stopped
-                } else {
-                    self.localServerState = .failed("FinchMoEServer exited with status \(process.terminationStatus).")
-                }
-            }
-        }
-        outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor in
-                guard let self, self.localServerProcess === process else { return }
-                self.localServerLog.append(text)
-                if text.contains("FinchMoEServer ready") {
-                    self.localServerState = .running(
-                        URL(string: "http://127.0.0.1:\(self.localServerPort)")!)
-                }
-            }
-        }
-
-        do {
-            try process.run()
-            localServerProcess = process
-        } catch {
-            outputPipe.fileHandleForReading.readabilityHandler = nil
-            localServerState = .failed("Failed to start FinchMoEServer: \(error)")
-        }
-        #else
-        localServerState = .failed(
-            "The local HTTP server runs as a sibling process, which is available in the Mac app only.")
-        #endif
-    }
-
-    public func stopLocalServer() {
-        #if canImport(AppKit)
-        guard let process = localServerProcess else {
-            localServerState = .stopped
-            localServerLog = ""
-            return
-        }
-        process.terminate()
-        localServerProcess = nil
-        localServerState = .stopped
-        #else
-        localServerState = .stopped
-        localServerLog = ""
-        #endif
     }
 
     public func installModel() {
@@ -896,11 +1067,14 @@ public final class AppModel {
             // The installer promotes into a `realpath`-resolved directory,
             // which can differ from the row's logical path (the checkout's
             // `models/` is a symlink; on iOS `/var` is). `modelChoice`
-            // canonicalizes both sides, so this cannot clear a correct
-            // highlight.
+            // canonicalizes both sides. A custom download root is not one of
+            // the default row paths, so keep the already-selected row rather
+            // than clearing the highlight after a finished download.
             selectedModelChoice = Self.modelChoice(for: directory,
                                                    descriptor: installer.descriptor)
+                ?? selectedModelChoice
             loadState = .notLoaded
+            persistModelSelection()
         }
     }
 
@@ -989,6 +1163,26 @@ public final class AppModel {
                where: { $0 >= minimumSlots }) {
             runtimeOptions.expertCacheSlots = replacement
         }
+        let maximumChunk = min(
+            AppRuntimeOptions.maximumPrefillChunkTokens(
+                for: installDescriptor.architecture),
+            memoryCap?.prefillChunkTokens ?? Int.max)
+        if runtimeOptions.prefillChunkTokens > maximumChunk {
+            runtimeOptions.prefillChunkTokens = maximumChunk
+        }
+        let maximumSlots = min(
+            AppRuntimeOptions.maximumExpertCacheSlots(
+                for: installDescriptor.architecture),
+            memoryCap?.expertCacheSlots ?? Int.max)
+        if runtimeOptions.expertCacheSlots > maximumSlots {
+            runtimeOptions.expertCacheSlots = maximumSlots
+        }
+    }
+
+    /// Persists edits made in the Settings tab without waiting for the next
+    /// chat send.
+    public func saveSettingsNow() {
+        persistSettings()
     }
 
     private func persistSettings() {
@@ -1003,6 +1197,7 @@ public final class AppModel {
             topP: topP,
             prefillEnabled: runtimeOptions.prefillEnabled,
             prefillChunkTokens: runtimeOptions.prefillChunkTokens,
+            prefillAuto: runtimeOptions.prefillAuto,
             expertCachePolicy: runtimeOptions.expertCachePolicy,
             promptReuseEnabled: promptReuseEnabled,
             modelVerification: runtimeOptions.modelVerification,
@@ -1069,6 +1264,7 @@ public final class AppModel {
         outputPromptText = ""
         outputText = ""
         pendingImages.removeAll()
+        pendingDocuments.removeAll()
         generationTranscriptMailbox?.reset()
         diagnostics = nil
         error = nil
@@ -1076,24 +1272,43 @@ public final class AppModel {
     }
 
     public func run() {
-        guard canRun else { return }
+        guard pendingReplyFork != nil ? canRunReplyFork : canRun else {
+            // Never leave a staged fork behind a refused run: the next
+            // ordinary send would silently become a fork.
+            pendingReplyFork = nil
+            return
+        }
+        let replyFork = pendingReplyFork
         let request: AppGenerationRequest
         do {
             request = try makeRequest()
         } catch let appError as AppInferenceError {
+            pendingReplyFork = nil
             error = appError
             return
         } catch {
+            pendingReplyFork = nil
             let appError = AppInferenceError.unknown("\(error)")
             self.error = appError
             return
         }
+        pendingReplyFork = nil
         persistSettings()
 
         generationTranscriptMailbox?.reset()
         outputPromptText = request.prompt
-        outputText = ""
-        beginChatExchange(prompt: request.prompt, images: request.images)
+        outputText = replyFork?.prefixText ?? ""
+        if let replyFork {
+            // The model is replacing the last reply from inside it: no user
+            // turn was sent and no new bubble is owed.
+            beginReplyFork(prefixText: replyFork.prefixText)
+        } else {
+            // The bubble shows what the user typed; the documents are chips on
+            // that turn. `request.prompt` is the composed text the model reads.
+            beginChatExchange(prompt: promptText,
+                              images: request.images,
+                              documents: pendingDocuments)
+        }
         diagnostics = nil
         error = nil
         hasHandledTerminalEvent = false
@@ -1108,6 +1323,8 @@ public final class AppModel {
         livePrefillDone = 0
         livePrefillTotal = 0
         livePrefillCached = 0
+        livePrefillElapsedSeconds = 0
+        livePrefillTokensPerSecond = 0
         liveMemoryBytes = nil
         // An image turn spends its first seconds in the vision tower, before
         // the text engine has any prefill counts to report. Naming that phase
@@ -1115,15 +1332,16 @@ public final class AppModel {
         // picture that is still being encoded.
         phase = request.hasImageContent ? .processingImage : .prefill
         runState = .running
-        if sentPromptBehavior == .clear {
+        if sentPromptBehavior == .clear, replyFork == nil {
             promptText = ""
             pendingImages.removeAll()
+            pendingDocuments.removeAll()
         }
 
-        runTask = Task.detached { [weak self, client, request] in
+        runTask = Task.detached { [weak self, activeClient, request] in
             guard let self else { return }
             do {
-                for try await event in client.generate(request) {
+                for try await event in activeClient.generate(request) {
                     await self.apply(event)
                 }
             } catch let appError as AppInferenceError {
@@ -1134,21 +1352,36 @@ public final class AppModel {
         }
     }
 
-    public func cancel() {
-        guard canCancel else { return }
-        isCancellationPending = true
-        client.cancel()
-    }
-
-    public func makeRequest() throws -> AppGenerationRequest {
+    /// Runs one Code-tab turn over the same loaded model and client as chat.
+    /// The caller owns the Code transcript; this method only serializes the
+    /// inference slot and forwards events.
+    public func runCodeTurn(
+        prompt: String,
+        history: [AppChatTurn],
+        images: [AppImageAttachment] = [],
+        maxNewTokens: Int? = nil,
+        onEvent: @escaping @MainActor @Sendable (AppInferenceEvent) -> Void
+    ) async throws {
+        guard !isAnyRunActive else {
+            throw AppInferenceError.invalidRequest(
+                "A generation is already running.")
+        }
+        guard isModelAvailable else {
+            throw AppInferenceError.modelNotLoaded
+        }
+        guard !loadState.isLoading else {
+            throw AppInferenceError.invalidRequest("The model is still loading.")
+        }
+        guard !hasStaleLoadedRuntime else {
+            throw AppInferenceError.reloadRequired
+        }
         let request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: modelPathText),
-            prompt: promptText,
-            images: pendingImages.map(\.attachment),
-            history: activeSession.replayableMessages.map { message in
-                chatTurn(for: message)
-            },
-            maxNewTokens: maxNewTokensOverride ?? effectiveMaxContextTokens,
+            prompt: prompt,
+            images: images,
+            history: history,
+            maxNewTokens: maxNewTokens
+                ?? maxNewTokensOverride ?? Self.defaultMaxNewTokens,
             maxContextTokens: effectiveMaxContextTokens,
             temperature: Float(temperature),
             topK: topKEnabled ? topK : nil,
@@ -1156,17 +1389,100 @@ public final class AppModel {
             repetitionPenalty: 1.0,
             runtimeOptions: effectiveRuntimeOptions,
             promptReuseEnabled: promptReuseEnabled)
-        try request.validate(requireModelDirectory: true)
+        if !isAppleEngine {
+            try request.validate(requireModelDirectory: true)
+        }
+        generationTranscriptMailbox?.reset()
+        externalRunActive = true
+        defer { externalRunActive = false }
+        for try await event in activeClient.generate(request) {
+            onEvent(event)
+        }
+    }
+
+    public func cancelCodeTurn() {
+        activeClient.cancel()
+    }
+
+    public func cancel() {
+        guard canCancel else { return }
+        if externalRunActive {
+            activeClient.cancel()
+            return
+        }
+        isCancellationPending = true
+        activeClient.cancel()
+    }
+
+    public func makeRequest() throws -> AppGenerationRequest {
+        // A reply-page fork does not render the conversation: the session
+        // resumes the exact token stream the page was captured on. `prompt`
+        // carries the visible reply text before the page, which the bubble
+        // shows and the next turn's history carries.
+        if let fork = pendingReplyFork {
+            let request = AppGenerationRequest(
+                modelDirectory: URL(fileURLWithPath: modelPathText),
+                prompt: fork.prefixText,
+                images: [],
+                history: [],
+                maxNewTokens: maxNewTokensOverride ?? Self.defaultMaxNewTokens,
+                maxContextTokens: effectiveMaxContextTokens,
+                temperature: Float(temperature),
+                topK: topKEnabled ? topK : nil,
+                topP: topKEnabled && topPEnabled ? Float(topP) : nil,
+                repetitionPenalty: 1.0,
+                runtimeOptions: effectiveRuntimeOptions,
+                promptReuseEnabled: promptReuseEnabled,
+                replyPagePosition: fork.position)
+            if !isAppleEngine {
+                try request.validate(requireModelDirectory: true)
+            }
+            return request
+        }
+        let basePrompt = AppDocumentPrompt.compose(
+            prompt: promptText, documents: pendingDocuments)
+        let request = AppGenerationRequest(
+            modelDirectory: URL(fileURLWithPath: modelPathText),
+            prompt: ChartPrompt.augment(basePrompt, userText: promptText),
+            images: pendingImages.map(\.attachment),
+            history: activeSession.replayableMessages.map { message in
+                chatTurn(for: message)
+            },
+            maxNewTokens: maxNewTokensOverride ?? Self.defaultMaxNewTokens,
+            maxContextTokens: effectiveMaxContextTokens,
+            temperature: Float(temperature),
+            topK: topKEnabled ? topK : nil,
+            topP: topKEnabled && topPEnabled ? Float(topP) : nil,
+            repetitionPenalty: 1.0,
+            runtimeOptions: effectiveRuntimeOptions,
+            promptReuseEnabled: promptReuseEnabled)
+        // AFM has no directory to validate; the OS owns the model.
+        if !isAppleEngine {
+            try request.validate(requireModelDirectory: true)
+        }
         return request
     }
 
+    /// The new-token cap when nothing overrides it. The old default was the
+    /// whole context, so a degenerating model at a large context could loop
+    /// for tens of thousands of tokens — minutes of repetition that reads as
+    /// "never stops". The client still clamps this against
+    /// `context − prompt`; this only bounds the runaway tail.
+    private static let defaultMaxNewTokens = 8_192
+
     func apply(_ event: AppInferenceEvent) {
         switch event {
-        case .prefillProgress(let done, let total, let cached):
+        case .prefillProgress(let done, let total, let cached, let elapsedSeconds):
             phase = .prefill
             livePrefillDone = done
             livePrefillTotal = total
             livePrefillCached = cached
+            let elapsed = elapsedSeconds.isFinite ? max(elapsedSeconds, 0) : 0
+            livePrefillElapsedSeconds = elapsed
+            let computed = max(done - cached, 0)
+            livePrefillTokensPerSecond = elapsed > 0
+                ? Double(computed) / elapsed
+                : 0
         case .token(let token):
             phase = .decode
             liveTokenCount = token.index + 1
@@ -1280,26 +1596,14 @@ public final class AppModel {
         }
     }
 
+    private static func fallbackChoice(
+        for descriptor: AppModelInstallDescriptor
+    ) -> AppModelChoice? {
+        AppModelChoice.allCases.first { $0.descriptor == descriptor }
+    }
+
     private static func canonicalURL(_ url: URL) -> URL {
         url.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL
     }
 
-    #if canImport(AppKit)
-    /// The sibling `FinchMoEServer` binary, next to this executable or in the
-    /// checkout's build directory. macOS-only, like the server itself.
-    private static func localServerExecutableURL() -> URL? {
-        let fileManager = FileManager.default
-        let executableName = "FinchMoEServer"
-        var candidates: [URL] = []
-        if let executableURL = Bundle.main.executableURL {
-            candidates.append(executableURL.deletingLastPathComponent()
-                .appendingPathComponent(executableName, isDirectory: false))
-        }
-        if let root = AppModelLocation.packageRootURL() {
-            candidates.append(root.appendingPathComponent(".build/release/\(executableName)", isDirectory: false))
-            candidates.append(root.appendingPathComponent(".build/debug/\(executableName)", isDirectory: false))
-        }
-        return candidates.first { fileManager.isExecutableFile(atPath: $0.path) }
-    }
-    #endif
 }

@@ -76,6 +76,7 @@ import FinchMoEValidationSupport
         private(set) var chunkedCalls = 0
         private(set) var lastOutputMode: PrefillOutputMode?
         private(set) var lastConfig: PrefillRuntimeConfig?
+        private(set) var lastMultimodal: MultimodalPrefillInput?
 
         init(vocabSize: Int,
              firstToken: Int32,
@@ -91,6 +92,7 @@ import FinchMoEValidationSupport
             chunkedCalls = 0
             lastOutputMode = nil
             lastConfig = nil
+            lastMultimodal = nil
         }
 
         func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
@@ -112,6 +114,23 @@ import FinchMoEValidationSupport
             onProgress(tokens.count)
             return PrefillResult(newPosition: startPosition + tokens.count,
                                  seed: seed)
+        }
+
+        func prefillChunked(tokens: ArraySlice<Int32>,
+                            startPosition: Int,
+                            outputMode: PrefillOutputMode,
+                            config: PrefillRuntimeConfig,
+                            into logits: MTLBuffer,
+                            onProgress: (Int) -> Void,
+                            multimodal: MultimodalPrefillInput?) async throws -> PrefillResult {
+            lastMultimodal = multimodal
+            return try await prefillChunked(
+                tokens: tokens,
+                startPosition: startPosition,
+                outputMode: outputMode,
+                config: config,
+                into: logits,
+                onProgress: onProgress)
         }
     }
 

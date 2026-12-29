@@ -180,6 +180,7 @@ let remoteTokenizerJSON = Data(#"{"model":{"type":"BPE"}}"#.utf8)
 let remoteTokenizerConfigJSON = Data(#"{"tokenizer_class":"PreTrainedTokenizerFast"}"#.utf8)
 let remoteSpecialTokensMapJSON = Data(#"{"eos_token":"<eos>"}"#.utf8)
 let remoteChatTemplateJinja = Data("{{ bos_token }}".utf8)
+let remoteProcessorConfigJSON = Data(#"{"image_processor":{"max_soft_tokens":280}}"#.utf8)
 
 @Suite(.serialized)
 struct RemotePayloadCopyTests {
@@ -189,7 +190,8 @@ struct RemotePayloadCopyTests {
 func remoteFiles(snapshotDir: String,
                          snap: SyntheticSnapshot.Snapshot,
                          includeRequiredTokenizer: Bool,
-                         includeOptionalTokenizer: Bool) throws -> [String: Data] {
+                         includeOptionalTokenizer: Bool,
+                         includeVisionSidecars: Bool = false) throws -> [String: Data] {
     var files = [
         "config.json": try Data(contentsOf: URL(fileURLWithPath:
             (snapshotDir as NSString).appendingPathComponent("config.json"))),
@@ -204,6 +206,9 @@ func remoteFiles(snapshotDir: String,
     if includeOptionalTokenizer {
         files["special_tokens_map.json"] = remoteSpecialTokensMapJSON
         files["chat_template.jinja"] = remoteChatTemplateJinja
+    }
+    if includeVisionSidecars {
+        files["processor_config.json"] = remoteProcessorConfigJSON
     }
     return files
 }
@@ -230,7 +235,8 @@ func remoteOptions(outputDir: String,
                            repoID: String = "owner/model",
                            revision: String = "main",
                            rangeChunkBytes: Int = 4096,
-                           copyAuditPath: String? = nil) -> RemoteStreamingRepackOptions {
+                           copyAuditPath: String? = nil,
+                           includeVision: Bool = false) -> RemoteStreamingRepackOptions {
     RemoteStreamingRepackOptions(
         repoID: repoID,
         revision: revision,
@@ -241,6 +247,7 @@ func remoteOptions(outputDir: String,
         minFreeReserveBytes: 0,
         overwrite: overwrite,
         resume: resume,
+        includeVision: includeVision,
         downloadSession: session,
         baseURL: URL(string: "https://hf.test")!,
         rangeRetryAttempts: rangeRetryAttempts,

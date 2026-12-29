@@ -11,6 +11,10 @@ public struct RemoteStreamingRepackOptions: Sendable {
     public let minFreeReserveBytes: UInt64
     public let overwrite: Bool
     public let resume: Bool
+    /// Include the Gemma source's BF16 vision tower (and its 4-bit projected
+    /// embedder) as a `vision/` payload. Refused for sources whose multimodal
+    /// tensor layout this remote plan does not know (only Gemma today).
+    public let includeVision: Bool
     public let dryRunSpaceCheck: Bool
     public let downloadSession: RemoteDownloadSession
     public let baseURL: URL
@@ -28,6 +32,7 @@ public struct RemoteStreamingRepackOptions: Sendable {
                 minFreeReserveBytes: UInt64 = 1 * 1024 * 1024 * 1024,
                 overwrite: Bool = false,
                 resume: Bool = false,
+                includeVision: Bool = false,
                 dryRunSpaceCheck: Bool = false,
                 downloadSession: RemoteDownloadSession = RemoteDownloadSession(),
                 baseURL: URL = URL(string: "https://huggingface.co")!,
@@ -44,6 +49,7 @@ public struct RemoteStreamingRepackOptions: Sendable {
         self.minFreeReserveBytes = minFreeReserveBytes
         self.overwrite = overwrite
         self.resume = resume
+        self.includeVision = includeVision
         self.dryRunSpaceCheck = dryRunSpaceCheck
         self.downloadSession = downloadSession
         self.baseURL = baseURL
@@ -188,10 +194,22 @@ public final class RemoteStreamingRepacker {
                                           arch: snapshot.arch,
                                           shardHeaders: snapshot.shardHeaders,
                                           outputDir: paths.partialDirectory)
+        let visionPayload: RemoteVisionPayloadPlan?
+        if options.includeVision {
+            guard snapshot.arch.modelFamily == ArchInfo.gemma4Family else {
+                throw RepackError.configurationInvalid(
+                    detail: "--include-vision is implemented for the Gemma source only")
+            }
+            visionPayload = try RemoteVisionPayloadPlan.make(
+                shardHeaders: snapshot.shardHeaders)
+        } else {
+            visionPayload = nil
+        }
         let rangePlan = try RangeCopyPlanner.plan(repackPlan: plan,
                                                   rangeChunkBytes: options.rangeChunkBytes,
                                                   layoutMode: "identity",
-                                                  layoutOrderSha256: nil)
+                                                  layoutOrderSha256: nil,
+                                                  visionPayload: visionPayload?.payload)
         var checkpoint = saved ?? RemoteInstallCheckpoint(
             repoID: options.repoID,
             requestedRevision: options.revision,
@@ -210,7 +228,9 @@ public final class RemoteStreamingRepacker {
                 throw RepackError.installStateIncompatible(
                     detail: "saved download source or copy plan changed")
             }
-            if try outputFilesMatch(plan: plan, rangePlan: rangePlan) {
+            if try outputFilesMatch(plan: plan,
+                                    rangePlan: rangePlan,
+                                    visionPayload: visionPayload?.payload) {
                 checkpoint.completedRanges = try Self.validatedCompletedRanges(
                     checkpoint.completedRanges,
                     copies: rangePlan.coalescedCopies,
@@ -219,7 +239,9 @@ public final class RemoteStreamingRepacker {
                 checkpoint.completedRanges = []
                 try FileManager.default.removeItem(atPath: paths.partialDirectory)
                 try Posix.mkdirP(paths.partialDirectory)
-                try createOutputFiles(plan: plan, paths: paths)
+                try createOutputFiles(plan: plan,
+                                      visionPayload: visionPayload?.payload,
+                                      paths: paths)
             }
             try checkpoint.write(
                 to: paths.checkpointFile,
@@ -227,6 +249,7 @@ public final class RemoteStreamingRepacker {
         }
         let outputBytes = plan.resident.totalSize
             + plan.layers.reduce(UInt64(0)) { $0 + $1.fileSize }
+            + (visionPayload?.fileBytes ?? 0)
         progress(.planning(downloadBytes: rangePlan.remoteBytesToDownload,
                            outputBytes: outputBytes))
         let reusedDestinationBytes = checkpoint.completedRanges.reduce(UInt64(0)) {
@@ -249,7 +272,10 @@ public final class RemoteStreamingRepacker {
         audit.remoteGapBytesDownloaded = rangePlan.remoteGapBytesDownloaded
         audit.sourceSnapshotSha256 = snapshot.metadata.indexSha256Hex
         audit.bitWidthOverridesHonored = snapshot.metadata.bitsOverrides.count
-        audit.tensorsDroppedMultimodal = plan.excludedMultimodalTensorNames
+        let includedVisionNames = visionPayload?.includedTensorNames ?? []
+        audit.tensorsDroppedMultimodal = plan.excludedMultimodalTensorNames.filter {
+            !includedVisionNames.contains($0)
+        }
         audit.packedExpertLayoutMode = "identity"
 
         if options.dryRunSpaceCheck {
@@ -272,7 +298,9 @@ public final class RemoteStreamingRepacker {
 
         if saved == nil {
             progress(.reservingOutput(bytes: outputBytes))
-            try createOutputFiles(plan: plan, paths: paths)
+            try createOutputFiles(plan: plan,
+                                  visionPayload: visionPayload?.payload,
+                                  paths: paths)
             try checkpoint.write(
                 to: paths.checkpointFile,
                 parentDirectory: paths.parentDirectory)
@@ -310,6 +338,13 @@ public final class RemoteStreamingRepacker {
                     parentDirectory: paths.parentDirectory)
             })
 
+        if visionPayload != nil {
+            let path = (paths.partialDirectory as NSString)
+                .appendingPathComponent(VisionPayloadWriter.relativePath)
+            try recordOutputFile(relativePath: VisionPayloadWriter.relativePath,
+                                 path: path,
+                                 progress: progress)
+        }
         try recordOutputFile(relativePath: "model_weights.bin",
                              path: plan.resident.path,
                              progress: progress)
@@ -334,6 +369,7 @@ public final class RemoteStreamingRepacker {
         try await copyRemoteMetadataSidecars(snapshot: snapshot,
                                              remote: remote,
                                              partialDir: paths.partialDirectory,
+                                             includeVision: visionPayload != nil,
                                              progress: progress)
         try? FileManager.default.removeItem(atPath: paths.rangeTemporaryFile)
         try? FileManager.default.removeItem(atPath: paths.metadataDirectory)
@@ -393,6 +429,7 @@ public final class RemoteStreamingRepacker {
     }
 
     private func createOutputFiles(plan: RepackPlan,
+                                   visionPayload: VisionPayloadWriter.Payload? = nil,
                                    paths: RemoteInstallPaths) throws {
         try Posix.mkdirP((paths.partialDirectory as NSString)
             .appendingPathComponent("packed_experts"))
@@ -408,11 +445,33 @@ public final class RemoteStreamingRepacker {
             try Posix.fsync(descriptor, path: layer.path)
             close(descriptor)
         }
+        if let visionPayload {
+            let visionDirectory = (paths.partialDirectory as NSString)
+                .appendingPathComponent("vision")
+            try Posix.mkdirP(visionDirectory)
+            let path = (visionDirectory as NSString)
+                .appendingPathComponent("vision.safetensors")
+            let descriptor = try Posix.openCreateRW(path)
+            defer { close(descriptor) }
+            try Posix.ftruncate(descriptor, path: path, size: visionPayload.fileBytes)
+            var headerLength = UInt64(visionPayload.header.count).littleEndian
+            try withUnsafeBytes(of: &headerLength) { raw in
+                try Posix.pwriteAll(fd: descriptor, path: path,
+                                    buf: raw.baseAddress!, count: raw.count, offset: 0)
+            }
+            try visionPayload.header.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                try Posix.pwriteAll(fd: descriptor, path: path,
+                                    buf: base, count: raw.count, offset: 8)
+            }
+            try Posix.fsync(descriptor, path: path)
+        }
         try Posix.fsyncDirectory(paths.partialDirectory)
     }
 
     private func outputFilesMatch(plan: RepackPlan,
-                                  rangePlan: RangeCopyPlan) throws -> Bool {
+                                  rangePlan: RangeCopyPlan,
+                                  visionPayload: VisionPayloadWriter.Payload? = nil) throws -> Bool {
         for output in rangePlan.expectedOutputs {
             let path = ((plan.resident.path as NSString).deletingLastPathComponent
                 as NSString).appendingPathComponent(output.relativePath)
@@ -420,6 +479,31 @@ public final class RemoteStreamingRepacker {
             let descriptor = try Posix.openReadNoFollow(path)
             defer { close(descriptor) }
             guard try Posix.fileSize(fd: descriptor, path: path) == output.size else {
+                return false
+            }
+        }
+
+        // The vision container's size alone cannot prove its header survived a
+        // resume: a truncated or foreign header would still pass the size
+        // check. Compare the fixed prefix the range plan was built from.
+        if let visionPayload {
+            let path = ((plan.resident.path as NSString).deletingLastPathComponent
+                as NSString).appendingPathComponent(VisionPayloadWriter.relativePath)
+            guard try Posix.entryKind(path) == .regular else { return false }
+            let descriptor = try Posix.openReadNoFollow(path)
+            defer { close(descriptor) }
+            let total = 8 + visionPayload.header.count
+            var data = Data(count: total)
+            try data.withUnsafeMutableBytes { raw in
+                try Posix.preadAll(fd: descriptor, path: path,
+                                   buf: raw.baseAddress!, count: total, offset: 0)
+            }
+            var length: UInt64 = 0
+            for index in 0..<8 {
+                length |= UInt64(data[index]) << UInt64(index * 8)
+            }
+            guard length == UInt64(visionPayload.header.count) else { return false }
+            guard data.subdata(in: 8..<total) == visionPayload.header else {
                 return false
             }
         }
@@ -501,6 +585,7 @@ public final class RemoteStreamingRepacker {
     private func copyRemoteMetadataSidecars(snapshot: RemoteSnapshot,
                                            remote: HuggingFaceRemoteSource,
                                            partialDir: String,
+                                           includeVision: Bool = false,
                                            progress: @Sendable (ModelInstallProgress) -> Void) async throws {
         let tokenizerDir = (partialDir as NSString).appendingPathComponent("tokenizer")
         for filename in ["config.json"] {
@@ -546,6 +631,55 @@ public final class RemoteStreamingRepacker {
             try recordOutputFile(relativePath: "tokenizer/\(file.name)",
                                  path: dst,
                                             progress: progress)
+        }
+
+        if includeVision {
+            let visionDir = (partialDir as NSString).appendingPathComponent("vision")
+            try Posix.mkdirP(visionDir)
+            let destinations = Dictionary(
+                uniqueKeysWithValues: RemoteVisionPayloadPlan.configSources.map {
+                    ($0.source, $0.relativePath)
+                })
+            guard let modelConfigRelative = destinations["config.json"],
+                  let processorRelative = destinations["processor_config.json"] else {
+                throw RepackError.configurationInvalid(
+                    detail: "vision sidecar destinations are missing")
+            }
+
+            // config.json is already cached in the metadata directory; the
+            // vision runtime reads its own copy under the generic name.
+            let modelConfigSource = (snapshot.metadataDirectory as NSString)
+                .appendingPathComponent("config.json")
+            let modelConfig = (visionDir as NSString).appendingPathComponent(
+                (modelConfigRelative as NSString).lastPathComponent)
+            if try Posix.entryKind(modelConfig) == .regular {
+                try FileManager.default.removeItem(atPath: modelConfig)
+            }
+            try FileManager.default.copyItem(atPath: modelConfigSource,
+                                             toPath: modelConfig)
+            try recordOutputFile(relativePath: modelConfigRelative,
+                                 path: modelConfig,
+                                 progress: progress)
+
+            // The Gemma source names this processor_config.json; the install's
+            // generic vision sidecar name (and the probe/runtime contract) stays
+            // preprocessor_config.json.
+            let processorInfo = try await pinned.resolveFileInfo(
+                filename: "processor_config.json", audit: audit)
+            guard processorInfo.resolvedCommit == snapshot.resolvedCommit else {
+                throw RepackError.remoteProtocolInvalid(
+                    detail: "processor_config.json commit differs from index commit")
+            }
+            let preprocessorConfig = (visionDir as NSString).appendingPathComponent(
+                (processorRelative as NSString).lastPathComponent)
+            try await pinned.fetchSmallFile(filename: processorInfo.filename,
+                                            info: processorInfo,
+                                            capBytes: 1024 * 1024,
+                                            outputPath: preprocessorConfig,
+                                            audit: audit)
+            try recordOutputFile(relativePath: processorRelative,
+                                 path: preprocessorConfig,
+                                 progress: progress)
         }
     }
 

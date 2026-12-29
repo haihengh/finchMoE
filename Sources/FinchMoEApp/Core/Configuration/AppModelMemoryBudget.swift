@@ -5,7 +5,7 @@ import Foundation
 import FinchMoE
 
 /// Load-time caps a *device* (iPhone or iPad) applies to the largest vision
-/// model, as opposed to a Mac.
+/// models, as opposed to a Mac.
 ///
 /// Qwen 3.8 keeps ~3.9 GB of resident weights, and its vision payload adds a
 /// ~0.9 GB BF16 tower. On an iPhone whose jetsam ceiling is around 6 GB, the
@@ -13,6 +13,11 @@ import FinchMoE
 /// room for the tower once the KV cache and prefill scratch are allocated.
 /// The app therefore runs the 3.8 vision rows with a smaller budget while
 /// leaving the user's persisted (shared) settings untouched.
+///
+/// Qwen 4-35B-A3B rows take the same cap: `ArchConfig.isQwen3_8` includes the
+/// qwen4 family (the engine routes Qwen4 through the 3.8 stack), its vision
+/// tower is the same class of payload, and its top-8 routing fits the ten
+/// slots the cap allows.
 public enum AppModelMemoryBudget {
     public struct Cap: Equatable, Sendable {
         public let expertCacheSlots: Int
@@ -61,6 +66,40 @@ public enum AppModelMemoryBudget {
         // so the name describes the risk rather than the hardware.
         return false
         #endif
+    }
+
+    /// The PLE resident row cache's per-device default, in rows (Phase 4).
+    ///
+    /// The cache keeps raw on-disk n-gram rows in RAM so repeated 3-grams
+    /// decode without touching the drive. A row is 80 B in Qwen4's int4 PLE
+    /// (128-wide, g32) and 320 B in a raw-BF16 3.8 table, so the Mac default
+    /// of 65,536 rows is ~5–21 MB. That is the measured value: the whole
+    /// traced working set (~35K unique rows) fits, and the 32K prefill's
+    /// gather fell 32.7 → 3.0 s. Raising it to 131,072 measured no further
+    /// wall gain at 32K, so the Mac value stays put.
+    ///
+    /// A jetsam-managed device gets a quarter of that (~1–5 MB). The cap that
+    /// matters there is the process-kill ceiling, and a tighter cache only
+    /// costs PLE gather time — the same trade the expert-slot and chunk caps
+    /// make. Unlike those caps this is a default for *every* model with a
+    /// PLE (the 3.8 text rows as well as the capped vision rows), because the
+    /// cache is a fixed row count regardless of model size.
+    public static func pleCacheRows(
+        underJetsam: Bool = Self.runsUnderAJetsamCeiling
+    ) -> Int {
+        underJetsam ? 16_384 : 65_536
+    }
+
+    /// The cross-layer expert ring (Phase 5) as a device default. Its two
+    /// segments cost 2× the layer file (~866 MB on a 35B, ~2.7 GB on the
+    /// 125B), resident. On a Mac with room it is the measured faster prefill;
+    /// under a jetsam ceiling the segments are app memory counted against the
+    /// footprint, so it stays off there.
+    public static func prefillRing(
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        underJetsam: Bool = Self.runsUnderAJetsamCeiling
+    ) -> Bool {
+        !underJetsam && physicalMemory >= 16 << 30
     }
 
     /// Ten slots is the lowest the 3.8 decoder can use: it routes to ten
