@@ -129,6 +129,102 @@ import Testing
         #expect(model.activeSession.messages.last?.isComplete == true)
     }
 
+    @Test func continuingKeepsTheLastReplyAndAppendsADirective() async {
+        let client = MockInferenceClient(response: "second part", tokenDelayNanos: 1)
+        let model = readyModel(client: client)
+        model.promptText = "First question"
+        model.maxNewTokensOverride = 2
+
+        model.run()
+        await waitForIdle(model)
+        let firstReply = model.activeSession.messages.last
+        #expect(firstReply?.role == .assistant)
+        #expect(model.canContinueLastReply)
+
+        model.continueLastReply()
+
+        #expect(model.activeSession.messages.count == 4)
+        #expect(model.activeSession.messages[1].id == firstReply?.id,
+                "Continue must keep the reply it extends")
+        #expect(model.activeSession.messages[2].role == .user)
+        #expect(model.activeSession.messages[2].text == AppModel.continueDirective)
+        #expect(model.activeSession.messages[3].role == .assistant)
+        await waitForIdle(model)
+        #expect(model.activeSession.messages.last?.isComplete == true)
+    }
+
+    @Test func continueNeedsAFinishedReply() {
+        let model = readyModel(client: MockInferenceClient(response: "a",
+                                                           tokenDelayNanos: 1))
+        #expect(!model.canContinueLastReply,
+                "an empty session has nothing to extend")
+    }
+
+    @Test func editingAUserTurnDropsLaterMessagesAndReruns() async {
+        let client = MockInferenceClient(response: "an answer", tokenDelayNanos: 1)
+        let model = readyModel(client: client)
+        model.promptText = "First question"
+        model.maxNewTokensOverride = 2
+        model.run()
+        await waitForIdle(model)
+
+        model.promptText = "Second question"
+        model.run()
+        await waitForIdle(model)
+        #expect(model.activeSession.messages.count == 4)
+        let firstQuestionID = model.activeSession.messages[0].id
+
+        model.resendUserMessage(id: firstQuestionID, text: "Edited first question")
+        await waitForIdle(model)
+
+        #expect(model.activeSession.messages.count == 2,
+                "everything after the edited turn must be dropped")
+        #expect(model.activeSession.messages[0].role == .user)
+        #expect(model.activeSession.messages[0].text == "Edited first question")
+        #expect(model.activeSession.messages[1].role == .assistant)
+        #expect(model.activeSession.messages[1].isComplete == true)
+    }
+
+    @Test func editingTheReplyContinuesFromTheNewText() async throws {
+        let client = MockInferenceClient(response: "an answer", tokenDelayNanos: 1)
+        let model = readyModel(client: client)
+        model.promptText = "First question"
+        model.maxNewTokensOverride = 2
+        model.run()
+        await waitForIdle(model)
+        let reply = try #require(model.activeSession.messages.last)
+
+        model.resumeFromEditedReply(id: reply.id, text: "half a reply")
+        await waitForIdle(model)
+
+        #expect(model.activeSession.messages.count == 4,
+                "the edit stays and a continue exchange follows it")
+        #expect(model.activeSession.messages[1].id == reply.id)
+        #expect(model.activeSession.messages[1].text == "half a reply")
+        #expect(model.activeSession.messages[2].text == AppModel.continueDirective)
+        #expect(model.activeSession.messages[3].role == .assistant)
+        #expect(model.activeSession.messages[3].isComplete == true)
+    }
+
+    @Test func editingRefusesTurnsItCannotReplace() async {
+        let model = readyModel(client: MockInferenceClient(response: "a",
+                                                           tokenDelayNanos: 1))
+        model.promptText = "First question"
+        model.maxNewTokensOverride = 1
+        model.run()
+        await waitForIdle(model)
+        let assistantID = model.activeSession.messages[1].id
+        let userID = model.activeSession.messages[0].id
+
+        // A user id is not a reply.
+        model.resumeFromEditedReply(id: userID, text: "x")
+        #expect(model.activeSession.messages.count == 2)
+
+        // An assistant id is not a user turn.
+        model.resendUserMessage(id: assistantID, text: "x")
+        #expect(model.activeSession.messages.count == 2)
+    }
+
     @Test func deletingSessionsAlwaysLeavesOneChat() async {
         let model = readyModel(client: MockInferenceClient(response: "a", tokenDelayNanos: 1))
         model.promptText = "First question"
@@ -216,6 +312,70 @@ import Testing
         await waitForIdle(model)
 
         #expect(model.activeSession.messages.count == 2)
+    }
+
+    @Test func regeneratingFromAReplyPageForksTheLastReply() async throws {
+        let client = MockInferenceClient(response: "an entirely new tail",
+                                         tokenDelayNanos: 1)
+        client.replyPages = AppReplyPages(
+            pages: [AppReplyPage(position: 12, replyTokenOffset: 8, textLength: 5)],
+            replyTokenCount: 20,
+            replyCharacterCount: 5)
+        let model = readyModel(client: client)
+        model.promptText = "First question"
+        model.maxNewTokensOverride = 10
+
+        model.run()
+        await waitForIdle(model)
+        let reply = try #require(model.activeSession.messages.last)
+        let prefix = String(reply.text.prefix(5))
+        let messageCount = model.activeSession.messages.count
+
+        #expect(model.canRegenerateFromReplyPage)
+        model.regenerateLastReply(fromPage: client.replyPages.pages[0])
+
+        // The fork reuses the reply's bubble: no user turn is appended, and
+        // the bubble is cut back to the page's text before the new tail lands.
+        #expect(model.isRunning)
+        #expect(model.activeSession.messages.count == messageCount)
+        #expect(model.activeSession.messages.last?.text.hasPrefix(prefix) == true)
+
+        await waitForIdle(model)
+        let forked = try #require(model.activeSession.messages.last)
+        let forkRequest = try #require(client.lastRequest)
+        #expect(forkRequest.replyPagePosition == 12)
+        #expect(forkRequest.prompt == prefix)
+        #expect(forkRequest.history.isEmpty)
+        #expect(forked.text.hasPrefix(prefix))
+        #expect(forked.text != reply.text)
+        #expect(model.activeSession.messages.count == messageCount)
+    }
+
+    @Test func aReplyPageNeedsAnAssistantTurnAndSampling() async {
+        let client = MockInferenceClient(response: "an answer", tokenDelayNanos: 1)
+        let model = readyModel(client: client)
+        client.replyPages = AppReplyPages(
+            pages: [AppReplyPage(position: 12, replyTokenOffset: 8, textLength: 1)],
+            replyTokenCount: 20,
+            replyCharacterCount: 1)
+
+        // No assistant turn to fork yet.
+        #expect(!model.canRegenerateFromReplyPage)
+
+        model.promptText = "First question"
+        model.maxNewTokensOverride = 1
+        model.run()
+        await waitForIdle(model)
+        #expect(model.canRegenerateFromReplyPage)
+
+        // A greedy turn runs the fused head, which writes no logits row.
+        model.temperature = 0
+        #expect(!model.canRegenerateFromReplyPage)
+
+        // No captured pages, no fork.
+        model.temperature = 0.2
+        client.replyPages = .empty
+        #expect(!model.canRegenerateFromReplyPage)
     }
 
     private func readyModel(

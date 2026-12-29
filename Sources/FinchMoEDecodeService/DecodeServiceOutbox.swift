@@ -8,6 +8,7 @@ final class DecodeServiceOutbox: @unchecked Sendable {
         var done: Int
         var total: Int
         var cached: Int
+        var elapsedSeconds: Double
     }
 
     private struct State {
@@ -33,9 +34,10 @@ final class DecodeServiceOutbox: @unchecked Sendable {
     func publish(_ event: AppInferenceEvent) {
         condition.lock()
         switch event {
-        case .prefillProgress(let done, let total, let cached):
+        case .prefillProgress(let done, let total, let cached, let elapsedSeconds):
             state.latestPrefill = PrefillProgress(done: done, total: total,
-                                                  cached: cached)
+                                                  cached: cached,
+                                                  elapsedSeconds: elapsedSeconds)
             condition.signal()
         case .token(let token):
             state.pendingText += token.textDelta
@@ -105,7 +107,8 @@ final class DecodeServiceOutbox: @unchecked Sendable {
                     kind: .prefill, generationID: generationID,
                     sequence: prefillSequence,
                     cachedPromptTokens: prefill.cached,
-                    prefillDone: prefill.done, prefillTotal: prefill.total)
+                    prefillDone: prefill.done, prefillTotal: prefill.total,
+                    prefillSeconds: prefill.elapsedSeconds)
                 try handle.write(contentsOf: DecodeFrameCodec.encode(snapshot))
             }
             if !text.isEmpty || token != nil {

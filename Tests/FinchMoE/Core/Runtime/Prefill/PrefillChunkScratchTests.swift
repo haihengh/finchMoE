@@ -30,6 +30,15 @@ import Metal
         #expect(layout.totalPersistentBytes <= worksheetT32UpperBound)
     }
 
+    @Test func qwen38Chunk4096ScratchStaysUnderTwoGiB() {
+        let layout = PrefillChunkScratchLayout(
+            config: .qwen3_8_flashNext_125B,
+            chunkTokens: 4096,
+            maxContext: 4096)
+        #expect(layout.chunkTokens == 4096)
+        #expect(layout.totalPersistentBytes < 2 << 30)
+    }
+
     @Test func layoutClampsChunkSizeToRuntimeBounds() {
         #expect(PrefillChunkScratchLayout(config: .gemma4_26B_A4B, chunkTokens: 0).chunkTokens == 1)
         // The ceiling is `PrefillRuntimeConfig.maxChunkTokens`, raised from 128

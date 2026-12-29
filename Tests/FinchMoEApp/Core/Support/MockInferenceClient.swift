@@ -3,11 +3,17 @@ import Foundation
 
 /// Test double: streams canned word tokens behind the `AppInferenceClient`
 /// protocol so AppModel control flow stays testable without a model load.
-final class MockInferenceClient: AppInferenceClient, @unchecked Sendable {
+final class MockInferenceClient: AppInferenceClient, AppInferenceReplyPaging,
+    @unchecked Sendable {
     var response: String
     var tokenDelayNanos: UInt64
     var failureMessage: String?
     var prefillSteps: Int = 3
+    /// What the last generation was asked to do, for tests that assert on the
+    /// request the model built.
+    private(set) var lastRequest: AppGenerationRequest?
+    /// The pages a test pretends were captured by the previous generation.
+    var replyPages: AppReplyPages = .empty
 
     private let lock = NSLock()
     private var activeTask: Task<Void, Never>?
@@ -42,6 +48,7 @@ final class MockInferenceClient: AppInferenceClient, @unchecked Sendable {
                 continuation.finish(throwing: AppInferenceError.generationInFlight)
                 return
             }
+            lastRequest = request
             memorySampler.resetPeak()
             _ = memorySampler.sample()
             let generationID = UUID()
@@ -108,7 +115,8 @@ final class MockInferenceClient: AppInferenceClient, @unchecked Sendable {
             }
             try? await Task.sleep(nanoseconds: tokenDelayNanos)
             continuation.yield(.prefillProgress(done: step + 1, total: prefillSteps,
-                                                cached: 0))
+                                                cached: 0,
+                                                elapsedSeconds: Double(step + 1) * 0.01))
         }
         prefillEndDate = Date()
 

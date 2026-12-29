@@ -28,16 +28,20 @@ struct RepackCLITests {
         #expect(result.stderr.contains("no resumable install state exists"))
     }
 
-    @Test func includeVisionRequiresAnInputSnapshot() throws {
-        let output = temporaryOutput("vision-no-snapshot")
+    /// `--include-vision` is valid for the default remote Gemma source and for
+    /// a local Qwen snapshot, but a published `.finch` distribution has no
+    /// source tower to repack.
+    @Test func includeVisionIsRejectedForDownloadFinch() throws {
+        let output = temporaryOutput("vision-download-finch")
         defer { clean(output) }
         let result = try run([
+            "--download-finch", "owner/name",
             "--output", output,
             "--include-vision",
         ])
 
         #expect(result.status == 2)
-        #expect(result.stderr.contains("--include-vision requires --input-snapshot"))
+        #expect(result.stderr.contains("--include-vision applies to"))
     }
 
     @Test func includeVisionIsRejectedForVerification() throws {

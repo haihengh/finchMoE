@@ -20,6 +20,8 @@ import FinchMoEValidationSupport
         var kvValid: Int
         var window: Int
         var scale: Float
+        var blockStart: Int? = nil
+        var blockEnd: Int? = nil
     }
 
     @Test func prefillAttentionMatchesCPUReferenceFullAndSWA() throws {
@@ -68,6 +70,27 @@ import FinchMoEValidationSupport
         let rel = RelError.compute(actual: actual, reference: reference)
         #expect(maxAbs <= 2e-2, "ring prefill maxAbs=\(maxAbs) rel=\(rel)")
         #expect(rel <= 2e-2, "ring prefill rel=\(rel) maxAbs=\(maxAbs)")
+    }
+
+    /// Gemma's image spans attend bidirectionally inside the sliding layers:
+    /// a query inside a block sees the whole block, while text queries keep
+    /// the normal causal/windowed range.
+    @Test func prefillAttentionAppliesTheImageBlockMask() throws {
+        let cases: [(label: String, start: Int, chunk: Int, window: Int,
+                     blockStart: Int, blockEnd: Int)] = [
+            ("block-causal", 0, 8, 0, 2, 6),
+            ("block-inside-window", 0, 12, 8, 2, 6),
+            ("block-windowed-edge", 0, 16, 8, 10, 14),
+            ("block-offset", 4, 8, 0, 6, 10),
+        ]
+        for (index, c) in cases.enumerated() {
+            let fixture = Self.makeFixture(
+                start: c.start, chunk: c.chunk, window: c.window,
+                seed: 0xB10C + UInt64(index),
+                headDim: 32, qHeads: 4, kvHeads: 2,
+                blockStart: c.blockStart, blockEnd: c.blockEnd)
+            try Self.runAndCompare(fixture, label: c.label)
+        }
     }
 
     @Test func prefillAttentionMasksFutureChunkTokens() throws {
@@ -197,7 +220,9 @@ import FinchMoEValidationSupport
                                     seed: UInt64,
                                     headDim: Int = 8,
                                     qHeads: Int = 4,
-                                    kvHeads: Int = 2) -> Fixture {
+                                    kvHeads: Int = 2,
+                                    blockStart: Int? = nil,
+                                    blockEnd: Int? = nil) -> Fixture {
         let qStride = qHeads * headDim + 3
         let kvStride = kvHeads * headDim + 5
         let oStride = qHeads * headDim + 7
@@ -227,7 +252,8 @@ import FinchMoEValidationSupport
                        qStride: qStride, kvStride: kvStride, oStride: oStride,
                        headDim: headDim, qHeads: qHeads, kvHeads: kvHeads,
                        start: start, chunk: chunk, kvValid: kvValid,
-                       window: window, scale: 1.0)
+                       window: window, scale: 1.0,
+                       blockStart: blockStart, blockEnd: blockEnd)
     }
 
     private static func runAndCompare(_ fixture: Fixture, label: String) throws {
@@ -276,6 +302,26 @@ import FinchMoEValidationSupport
             oTokenStrideElements: UInt32(fixture.oStride),
             scale: fixture.scale)
 
+        var visionMask: PrefillVisionMask? = nil
+        if let blockStart = fixture.blockStart, let blockEnd = fixture.blockEnd {
+            var starts = [UInt32](repeating: UInt32.max,
+                                  count: fixture.kvValid)
+            var ends = [UInt32](repeating: 0, count: fixture.kvValid)
+            for position in blockStart..<blockEnd {
+                starts[position] = UInt32(blockStart)
+                ends[position] = UInt32(blockEnd)
+            }
+            let bytes = fixture.kvValid * MemoryLayout<UInt32>.stride
+            guard let startsBuffer = ctx.device.makeBuffer(
+                    bytes: starts, length: bytes, options: .storageModeShared),
+                  let endsBuffer = ctx.device.makeBuffer(
+                    bytes: ends, length: bytes, options: .storageModeShared) else {
+                Issue.record("vision mask allocation failed")
+                return []
+            }
+            visionMask = PrefillVisionMask(blockStarts: startsBuffer,
+                                           blockEnds: endsBuffer)
+        }
         let cb = ctx.queue.makeCommandBuffer()!
         prefill.encodeCausal(commandBuffer: cb,
                              q: qBuf,
@@ -288,7 +334,8 @@ import FinchMoEValidationSupport
                              outOffset: oPrefix * MemoryLayout<Float16>.size,
                              params: params,
                              kvRingCapacity: kvRingCapacity,
-                             path: path)
+                             path: path,
+                             visionMask: visionMask)
         cb.commit()
         cb.waitUntilCompleted()
 
@@ -318,12 +365,19 @@ import FinchMoEValidationSupport
             } else {
                 first = max(0, absQ + 1 - fixture.window)
             }
-            let last = min(fixture.kvValid, absQ + 1)
+            var firstKey = first
+            var lastKey = min(fixture.kvValid, absQ + 1)
+            if let blockStart = fixture.blockStart,
+               let blockEnd = fixture.blockEnd,
+               absQ >= blockStart, absQ < blockEnd {
+                firstKey = min(firstKey, blockStart)
+                lastKey = max(lastKey, blockEnd)
+            }
             for qh in 0..<fixture.qHeads {
                 let kvh = qh / qPerKV
                 var scores: [Float] = []
-                scores.reserveCapacity(last - first)
-                for key in first..<last {
+                scores.reserveCapacity(lastKey - firstKey)
+                for key in firstKey..<lastKey {
                     var score: Float = 0
                     for d in 0..<fixture.headDim {
                         let qv = fixture.q[t * fixture.qStride + qh * fixture.headDim + d]
@@ -339,7 +393,7 @@ import FinchMoEValidationSupport
                 }
                 for d in 0..<fixture.headDim {
                     var acc: Float = 0
-                    for (i, key) in (first..<last).enumerated() {
+                    for (i, key) in (firstKey..<lastKey).enumerated() {
                         let w = Foundation.exp(scores[i] - maxScore)
                         acc += w * fixture.v[key * fixture.kvStride + kvh * fixture.headDim + d]
                     }

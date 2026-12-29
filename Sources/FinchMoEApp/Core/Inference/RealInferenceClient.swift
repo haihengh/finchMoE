@@ -66,6 +66,9 @@ public final class RealInferenceClient: AppModelLifecycleClient,
     private let deviceBox = Mutex<MTLDevice?>(nil)
     private let generationTasks = GenerationTaskRegistry()
     private let integrity = Mutex<String?>(nil)
+    /// The reply pages of the last generation, readable from the main actor
+    /// without hopping onto the session actor.
+    private let replyPageBox = Mutex<AppReplyPages>(.empty)
 
     public init(memorySampler: AppMemorySampler = AppMemorySampler(),
                 promptReuseEnabled: Bool = RealInferenceClient.defaultPromptReuseEnabled) {
@@ -91,12 +94,17 @@ public final class RealInferenceClient: AppModelLifecycleClient,
                              options: AppRuntimeOptions,
                              forceLogitsHead: Bool,
                              onState: @escaping @Sendable (AppModelLoadState) -> Void) async throws {
-        try await session.ensureLoaded(
+        let replaced = try await session.ensureLoaded(
             key: SessionLoadKey(directory: modelDirectory.standardizedFileURL,
                                 maxContext: maxContextTokens,
                                 options: options,
                                 forceLogitsHead: forceLogitsHead),
             onState: onState)
+        // A replacement invalidates the pages the old runner captured; a
+        // repeat load of the same session keeps them.
+        if replaced {
+            replyPageBox.withLock { $0 = .empty }
+        }
         // Copied out of the actor rather than read on demand: the session
         // outlives this call, and a caller that asks later should see what the
         // *current* load decided, not what a previous one did.
@@ -141,6 +149,7 @@ public final class RealInferenceClient: AppModelLifecycleClient,
     public func unload() async {
         await session.unload()
         integrity.withLock { $0 = nil }
+        replyPageBox.withLock { $0 = .empty }
     }
 
     public func generate(_ request: AppGenerationRequest) -> AsyncThrowingStream<AppInferenceEvent, Error> {
@@ -152,9 +161,13 @@ public final class RealInferenceClient: AppModelLifecycleClient,
                 return
             }
             let task = Task { [self] in
-                await session.run(request: request,
-                                  memorySampler: memorySampler,
-                                  continuation: continuation)
+                await session.run(
+                    request: request,
+                    memorySampler: memorySampler,
+                    onReplyPages: { pages in
+                        self.replyPageBox.withLock { $0 = pages }
+                    },
+                    continuation: continuation)
                 generationTasks.clear(generationID)
             }
             generationTasks.attach(task, to: generationID)
@@ -169,6 +182,12 @@ public final class RealInferenceClient: AppModelLifecycleClient,
         generationTasks.takeCurrent()?.cancel()
     }
 
+}
+
+extension RealInferenceClient: AppInferenceReplyPaging {
+    public var replyPages: AppReplyPages {
+        replyPageBox.withLock { $0 }
+    }
 }
 
 struct SessionLoadKey: Equatable, Sendable {
@@ -213,6 +232,19 @@ struct TokenizerDirectoryCache: Equatable, Sendable {
 actor RealInferenceSession {
     private let promptReuseEnabled: Bool
     private var promptCache = SessionPromptCache()
+    /// Turn-boundary states for regenerate and edits (Phase 7). A point is
+    /// ~29 MB coded on Qwen 3.8 before its QSA timeline; at 32K the coded
+    /// timeline adds ~66 MB, so 128 MB keeps one long-context point (or
+    /// several short ones).
+    private var checkpointLadder = PrefillCheckpointLadder(
+        capacity: 2, byteBudget: 128 << 20)
+    /// Reply pages of the generation in flight or just finished: checkpoints
+    /// captured inside the reply, with the logits row each position samples
+    /// from, so a mid-reply regenerate costs no prefill. Bounded by the coded
+    /// state (~16 MB on 3.6, ~29 MB on 3.8 short-context; up to ~73–98 MB at
+    /// 32K); the newest pages survive, since regenerating from the tail of a
+    /// reply is the common case.
+    private var replyPages = ReplyPageStore()
     private var loadedKey: SessionLoadKey?
     private var ctx: MetalContext?
     private var tokenizer: GFTokenizer?
@@ -239,13 +271,20 @@ actor RealInferenceSession {
         self.promptReuseEnabled = promptReuseEnabled
     }
 
+    /// Loads the model, or returns without work when the requested session is
+    /// already resident. The result says whether a new runner was installed:
+    /// a replacement invalidates everything the old one captured, including
+    /// the reply-page snapshot the UI reads.
+    @discardableResult
     func ensureLoaded(key: SessionLoadKey,
-                      onState: @Sendable (AppModelLoadState) -> Void) async throws {
-        if loadedKey == key, runner != nil { return }
+                      onState: @Sendable (AppModelLoadState) -> Void) async throws -> Bool {
+        if loadedKey == key, runner != nil { return false }
 
         // The runner about to be replaced is the only thing that can still
         // make the retained prefix mean anything.
         promptCache.invalidate()
+        checkpointLadder.invalidate()
+        replyPages.invalidate()
         runner = nil
         scratch = nil
         visionEngine = nil
@@ -289,6 +328,7 @@ actor RealInferenceSession {
                 expecting: try ManifestReader.detectPreset(directoryURL: key.directory),
                 streamingMode: .pread(slotCount: runtimeConfiguration.expertCacheSlots),
                 expertCachePolicy: runtimeConfiguration.modelExpertCachePolicy,
+                prefillRing: runtimeConfiguration.prefillRing,
                 integrityPolicy: key.options.modelVerification.runtimeValue)
             try Task.checkCancellation()
 
@@ -309,6 +349,7 @@ actor RealInferenceSession {
             integrityDescription = loadedModel.integrityOutcome.logDescription
             onState(.ready(modelDirectory: key.directory,
                            loadSeconds: Date().timeIntervalSince(start)))
+            return true
         } catch is CancellationError {
             throw CancellationError()
         } catch let appError as AppInferenceError {
@@ -336,6 +377,34 @@ actor RealInferenceSession {
                          topK: request.topK,
                          topP: request.topP,
                          repetitionPenalty: request.repetitionPenalty)
+    }
+
+    /// Tokens between reply-page captures. Each page costs one int8 state
+    /// encode (~23 ms release on 3.8) plus the coded state held (~16 MB on
+    /// 3.6, ~29 MB on 3.8), so the interval trades mid-reply regenerate
+    /// granularity against decode time and memory: every 64 tokens is about
+    /// 0.4 ms per token, and `ReplyPageStore` keeps the newest few pages.
+    static let replyPageTokens = 64
+
+    /// The ladder point a turn records: the last whole 32-token page before
+    /// the prompt's end, so a regenerate re-prefills at most one page. The
+    /// point sits before the chat template's reply tail whenever the tail
+    /// fits inside that page, which is what keeps its token prefix stable
+    /// across turns. Short prompts skip the ladder: a point costs ~29 MB on
+    /// 3.8 and a capture pass, and re-prefilling 1,024 tokens is only a few
+    /// seconds — the point starts paying for itself past that.
+    static func turnBoundaryCheckpointPosition(promptTokenCount: Int) -> Int? {
+        PrefillCheckpointPolicy.turnBoundary(promptTokenCount: promptTokenCount)
+    }
+
+    /// Every whole 4,096-token mark of a long prompt, plus the turn boundary.
+    /// A mark is where a cancelled prefill can retry from: the chunked
+    /// prefill checks cancellation between chunks, so the last captured mark
+    /// is the most progress a Stop can preserve.
+    static func checkpointPositions(promptTokenCount: Int,
+                                    turnBoundary: Int?) -> [Int] {
+        PrefillCheckpointPolicy.positions(promptTokenCount: promptTokenCount,
+                                          turnBoundary: turnBoundary)
     }
 
     static func effectiveMaxNewTokens(requested: Int,
@@ -374,6 +443,8 @@ actor RealInferenceSession {
 
     func unload() {
         promptCache.invalidate()
+        checkpointLadder.invalidate()
+        replyPages.invalidate()
         runner = nil
         scratch = nil
         visionEngine = nil
@@ -458,27 +529,22 @@ actor RealInferenceSession {
 
     func run(request: AppGenerationRequest,
              memorySampler: AppMemorySampler,
+             onReplyPages: @escaping @Sendable (AppReplyPages) -> Void = { _ in },
              continuation: AsyncThrowingStream<AppInferenceEvent, Error>.Continuation) async {
+        // A new run invalidates what the UI could offer: pages belong to the
+        // previous reply, and the KV they sit on is about to move. A fork
+        // still resolves from the session's own store before the first token.
+        onReplyPages(.empty)
         // Image embedding injection is a chunked-prefill feature; a user who
-        // turned prefill off still gets a working image turn. The image turn
-        // must not grow the chunk past the configured one: prefill scratch is
-        // the difference between fitting and hitting jetsam on a device, and
-        // the 3.8-vision cap already pins the largest choice to its own
-        // `prefillChunkTokens` (128 today).
+        // turned prefill off still gets a working image turn.
         let hasImages = request.hasImageContent
-        let prefillConfig = hasImages
-            ? .production(chunkTokens: min(
-                request.runtimeOptions.prefillChunkTokens,
-                PrefillRuntimeConfig.defaultChunked.chunkTokens))
-            : request.runtimeOptions.prefillConfig
+        // The catch paths report the prefill mode that was actually in use. It
+        // keeps the user setting until the loaded tokenizer lets us choose the
+        // image-turn chunk below.
+        var prefillConfig = request.runtimeOptions.prefillConfig
         let progress = ProgressState()
         do {
             try request.validate()
-            let executedPrefillMode: PrefillExecutedMode =
-                prefillConfig.mode == .chunked ? .chunked : .off
-            let prefillDiagnostics = PrefillExecutionDiagnostics(config: prefillConfig,
-                                                                 executedMode: executedPrefillMode,
-                                                                 kvStorageMode: .fp16)
             let requestKey = SessionLoadKey(
                 directory: request.modelDirectory.standardizedFileURL,
                 maxContext: request.maxContextTokens,
@@ -489,6 +555,31 @@ actor RealInferenceSession {
             guard let runner, let tokenizer, let ctx, let scratch else {
                 throw AppInferenceError.modelLoadFailed("session lost its loaded state")
             }
+
+            // The image turn must not grow the chunk past the configured one:
+            // prefill scratch is the difference between fitting and hitting
+            // jetsam on a device, and the 3.8-vision cap pins its own chunk.
+            // Gemma is different: an image span cannot cross a chunk boundary,
+            // so a Gemma image turn needs at least 512 tokens (the largest
+            // shipped image run is 280). Text-only turns keep the user setting.
+            let promptStyle = AppVisionPromptStyle.forTokenizer(tokenizer)
+            if hasImages {
+                let requested = request.runtimeOptions.prefillChunkTokens
+                let chunk = promptStyle == .gemma
+                    ? min(max(requested, 512),
+                          PrefillRuntimeConfig.defaultChunked.chunkTokens)
+                    : min(requested,
+                          PrefillRuntimeConfig.defaultChunked.chunkTokens)
+                prefillConfig = .production(chunkTokens: chunk)
+            } else {
+                prefillConfig = request.runtimeOptions.prefillConfig
+            }
+            let executedPrefillMode: PrefillExecutedMode =
+                prefillConfig.mode == .chunked ? .chunked : .off
+            let prefillDiagnostics = PrefillExecutionDiagnostics(
+                config: prefillConfig,
+                executedMode: executedPrefillMode,
+                kvStorageMode: .fp16)
 
             // The whole conversation is replayed every turn, so a long chat can
             // outgrow the window. Oldest exchanges are dropped until the
@@ -502,6 +593,11 @@ actor RealInferenceSession {
             let cachedPromptTokens: Int
             var multimodal: MultimodalPrefillInput?
             let visionTurn = hasImages
+            /// A mid-reply fork: the page's state and saved row replace the
+            /// prompt render, and no prefill runs.
+            var replyResume: ReplyPointResume?
+            /// The visible reply text before the fork's page.
+            var replyForkPrefixText: String?
 
             if hasImages {
                 // Only an uncached image needs the tower. Replayed images are
@@ -522,7 +618,8 @@ actor RealInferenceSession {
                 let fits: ([AppChatTurn]) -> Bool = { candidate in
                     let candidateMessages = AppVisionPromptBuilder.messages(
                         history: candidate, prompt: request.prompt,
-                        images: request.images, tokenCounts: tokenCounts)
+                        images: request.images, tokenCounts: tokenCounts,
+                        style: promptStyle)
                     guard let rendered = try? tokenizer.applyChatTemplate(candidateMessages)
                     else { return false }
                     return tokenizer.encode(rendered, addBOS: false).count + answerReserve
@@ -545,8 +642,11 @@ actor RealInferenceSession {
                 start = .reset
                 cachedPromptTokens = 0
                 // An image-conditioned KV prefix cannot be identified by token
-                // ids alone, so image turns never reuse or publish the cache.
+                // ids alone, so image turns never reuse or publish the cache,
+                // and a text checkpoint cannot satisfy their mRoPE timeline.
                 promptCache.invalidate()
+                checkpointLadder.invalidate()
+                replyPages.invalidate()
                 runner.reset()
                 #if canImport(UIKit)
                 // The tower's ~0.9 GB is only needed to encode an uncached
@@ -556,6 +656,42 @@ actor RealInferenceSession {
                 // images working; a new image loads the tower again.
                 visionEngine = nil
                 #endif
+            } else if let pagePosition = request.replyPagePosition {
+                // A mid-reply fork: the conversation did not grow, the reply
+                // is being replaced from a point inside it. The page's exact
+                // token stream is the prompt, so the retained KV must still
+                // back it; the checkpoint restore rewinds the cursor and the
+                // saved logits row samples the next token without a prefill.
+                guard promptReuseEnabled, request.promptReuseEnabled else {
+                    throw AppInferenceError.invalidRequest(
+                        "A reply-page regenerate needs prompt reuse: it resumes the retained KV.")
+                }
+                guard !request.isPureGreedy else {
+                    throw AppInferenceError.invalidRequest(
+                        "A reply-page regenerate needs sampling: the greedy fused head never writes the logits row a page resumes from.")
+                }
+                guard let page = replyPages.page(at: pagePosition) else {
+                    throw AppInferenceError.invalidRequest(
+                        "That reply page is no longer available.")
+                }
+                guard let entry = promptCache.entry,
+                      entry.kvPosition >= pagePosition,
+                      entry.kvBackedTokenIDs.count >= pagePosition,
+                      entry.kvBackedTokenIDs.prefix(pagePosition)
+                        .elementsEqual(page.tokenIDs) else {
+                    replyPages.invalidate()
+                    throw AppInferenceError.invalidRequest(
+                        "The conversation moved past that reply page; regenerate from the top instead.")
+                }
+                // Pages past the fork describe rows about to be overwritten.
+                replyPages.truncate(after: pagePosition)
+                messages = entry.inputMessages
+                promptIds = page.tokenIDs
+                start = .reset
+                cachedPromptTokens = pagePosition
+                replyResume = ReplyPointResume(checkpoint: page.checkpoint,
+                                               logits: page.logits)
+                replyForkPrefixText = request.prompt
             } else {
                 let fits: ([AppChatTurn]) -> Bool = { candidate in
                     guard let rendered = try? tokenizer.applyChatTemplate(
@@ -596,6 +732,24 @@ actor RealInferenceSession {
                     case .miss:
                         break
                     }
+
+                    // A stored turn-boundary state can fork from a shorter
+                    // prefix than the retained KV: regenerate (the same
+                    // prompt again) and edits whose change falls after a
+                    // point. The KV is positional, so the restore rewinds the
+                    // cursor and this turn's prefill overwrites the suffix.
+                    if resolved == nil,
+                       let point = checkpointLadder.match(renderedPromptIDs) {
+                        do {
+                            try runner.restoreStateCheckpoint(point.checkpoint)
+                            resolved = (renderedPromptIDs,
+                                        .resume(cachedPromptTokens: point.position),
+                                        point.position)
+                        } catch {
+                            // The cursor no longer reaches the point (the
+                            // runner was reset since it was taken): cold path.
+                        }
+                    }
                 }
                 if let resolved {
                     promptIds = resolved.promptIDs
@@ -603,11 +757,15 @@ actor RealInferenceSession {
                     cachedPromptTokens = resolved.cached
                 } else {
                     promptCache.invalidate()
+                    checkpointLadder.invalidate()
                     runner.reset()
                     promptIds = renderedPromptIDs
                     start = .reset
                     cachedPromptTokens = 0
                 }
+                // This turn's reply starts a fresh page set. A fork keeps the
+                // previous set (truncated) instead.
+                replyPages.begin(promptTokenCount: promptIds.count)
             }
             progress.promptTokenCount = promptIds.count
             guard promptIds.count < runner.maxContext else {
@@ -626,31 +784,93 @@ actor RealInferenceSession {
             progress.cachedPromptTokens = cachedPromptTokens
             progress.prefillStart = Date()
 
+            // Capture points during this prefill: every whole 4,096-token
+            // mark of a long prompt (a cancelled prefill retries from the
+            // last one) and the last page boundary before the reply tail
+            // (regenerate and edits).
+            let turnBoundaryPosition =
+                promptReuseEnabled && request.promptReuseEnabled
+                    ? Self.turnBoundaryCheckpointPosition(
+                        promptTokenCount: promptIds.count)
+                    : nil
+            let checkpointPositions = promptReuseEnabled && request.promptReuseEnabled
+                ? Self.checkpointPositions(promptTokenCount: promptIds.count,
+                                           turnBoundary: turnBoundaryPosition)
+                : []
+            var capturedCheckpoints: [Int: RealForwardRunner.StateCheckpoint] = [:]
+            func recordCapturedCheckpoints() {
+                for position in capturedCheckpoints.keys.sorted() {
+                    guard let checkpoint = capturedCheckpoints[position] else { continue }
+                    checkpointLadder.record(
+                        kind: position == turnBoundaryPosition
+                            ? .turnBoundary : .prefill,
+                        tokenIDs: Array(promptIds[0..<position]),
+                        checkpoint: checkpoint)
+                }
+            }
+
             var completed = false
             defer {
                 if !completed {
-                    // Whatever ended the generation early left the KV in a
-                    // state nobody has vouched for; drop the entry rather
-                    // than resume from it.
                     promptCache.invalidate()
-                    runner.reset()
+                    replyPages.invalidate()
+                    // A chunk may still be in flight; drain before either a
+                    // reset (which frees buffers) or a kept restore point.
+                    runner.drainGPU()
+                    if Task.isCancelled, !capturedCheckpoints.isEmpty {
+                        // Stop during a long prefill: the last checkpoint is
+                        // a valid prefix, so keep it and the KV. The retry of
+                        // the same prompt resumes from it instead of starting
+                        // over.
+                        recordCapturedCheckpoints()
+                    } else {
+                        checkpointLadder.invalidate()
+                        runner.reset()
+                    }
                 }
             }
+
+            // A page's token prefix arrives with each capture. The pages are
+            // collected into a local copy of the store — bounded as they are
+            // recorded — and swapped back in only if the generation finishes.
+            var capturedReplyPages = replyPages
+            let replyTextBase = replyForkPrefixText ?? ""
+            // Image turns never capture: their stream is not identified by
+            // token IDs alone, so no page could be resumed from it.
+            let replyPointInterval = promptReuseEnabled
+                && request.promptReuseEnabled && !visionTurn
+                ? Self.replyPageTokens : 0
 
             let result = try await runRawCompletion(
                 producer: runner, tokenizer: tokenizer, promptIds: promptIds,
                 config: config, context: ctx, scratch: scratch,
                 prefillConfig: prefillConfig,
                 multimodal: multimodal,
-                start: start) { event in
+                prefillCheckpointPositions: checkpointPositions,
+                onPrefillCheckpoint: { position, checkpoint in
+                    capturedCheckpoints[position] = checkpoint
+                },
+                start: start,
+                replyPoint: replyResume,
+                replyPointInterval: replyPointInterval,
+                replyPointStorage: .int8,
+                onReplyPoint: { position, tokenIDs, checkpoint, logits in
+                    capturedReplyPages.record(
+                        position: position,
+                        tokenIDs: tokenIDs,
+                        textLength: replyTextBase.count + progress.text.count,
+                        checkpoint: checkpoint,
+                        logits: logits)
+                }) { event in
                 switch event {
                 case .prefill(let done, let total):
                     if done == total {
                         progress.decodeStart = Date()
                         progress.countersAtDecodeStart = RunnerCounterSnapshot(runner)
                     }
-                    continuation.yield(.prefillProgress(done: done, total: total,
-                                                        cached: cachedPromptTokens))
+                    continuation.yield(.prefillProgress(
+                        done: done, total: total, cached: cachedPromptTokens,
+                        elapsedSeconds: progress.elapsedPrefillSeconds ?? 0))
                 case .token(let index, _, let delta):
                     if progress.firstTokenDate == nil { progress.firstTokenDate = Date() }
                     progress.generated = index + 1
@@ -669,11 +889,26 @@ actor RealInferenceSession {
                 }
             }
 
+            replyPages = capturedReplyPages
+            recordCapturedCheckpoints()
+
+            // A fork replaces the reply from inside: the prompt cache and the
+            // UI get the visible prefix plus the new tail, not just the tail.
+            let replyText = replyTextBase + progress.text
             if promptReuseEnabled, !visionTurn {
                 promptCache.publish(sessionKey: loadedKey,
                                     messages: messages,
-                                    assistantText: progress.text,
+                                    assistantText: replyText,
                                     result: result)
+            }
+            if promptCache.entry != nil {
+                let replyStart = replyPages.replyStart ?? result.kvBackedTokenIDs.count
+                onReplyPages(replyPages.snapshot(
+                    replyTokenCount: max(result.kvBackedTokenIDs.count - replyStart, 0),
+                    replyCharacterCount: replyText.count))
+            } else {
+                replyPages.invalidate()
+                onReplyPages(.empty)
             }
             completed = true
 

@@ -1249,6 +1249,7 @@ struct PrefillAttentionParams {
     uint kvTokenStrideElements;
     uint qTokenStrideElements;
     uint oTokenStrideElements;
+    uint useVisionMask;
     float scale;
 };
 
@@ -1311,6 +1312,8 @@ kernel void attention_prefill_causal_tiled(
     device const half* KScale [[buffer(6)]],
     device const char* V8 [[buffer(7)]],
     device const half* VScale [[buffer(8)]],
+    device const uint* visionBlockStarts [[buffer(9)]],
+    device const uint* visionBlockEnds [[buffer(10)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 tid [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1332,7 +1335,20 @@ kernel void attention_prefill_causal_tiled(
     if (p.slidingWindow != 0u && abs_q + 1u > p.slidingWindow) {
         first = abs_q + 1u - p.slidingWindow;
     }
-    const uint last_exclusive = min(p.kvValidCount, abs_q + 1u);
+    uint last_exclusive = min(p.kvValidCount, abs_q + 1u);
+    // Gemma 4's image spans attend bidirectionally inside the sliding layers.
+    // The whole span is in this chunk (the planner refuses to split one), so
+    // the query's visible set stays one contiguous range: causal/windowed keys
+    // plus the rest of its own block. For the shipped 280-token images the
+    // block is well inside the 1024-token window, so extending the range does
+    // not resurrect keys the window excluded.
+    if (p.useVisionMask != 0u) {
+        const uint blockStart = visionBlockStarts[abs_q];
+        if (blockStart != 0xFFFFFFFFu) {
+            first = min(first, blockStart);
+            last_exclusive = max(last_exclusive, visionBlockEnds[abs_q]);
+        }
+    }
 
     const bool int8KV = is_function_constant_defined(FC_ATTN_INT8_KV)
         && FC_ATTN_INT8_KV;

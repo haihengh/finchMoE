@@ -184,6 +184,33 @@ import Testing
         #expect(cache.match(sessionKey: key(), messages: [],
                             renderedPromptIDs: [0, 1, 2, 3, 4, 7]) == .miss)
     }
+
+    @Test func theTurnBoundaryPointSitsAtTheLastWholePage() {
+        #expect(RealInferenceSession.turnBoundaryCheckpointPosition(
+                    promptTokenCount: 2_000) == 1_984)
+        #expect(RealInferenceSession.turnBoundaryCheckpointPosition(
+                    promptTokenCount: 2_048) == 2_016,
+                "an exact page multiple steps back a page: the point must be a strict prefix")
+        #expect(RealInferenceSession.turnBoundaryCheckpointPosition(
+                    promptTokenCount: 1_024) == 992)
+        #expect(RealInferenceSession.turnBoundaryCheckpointPosition(
+                    promptTokenCount: 1_023) == nil)
+    }
+
+    @Test func prefillMarksPrecedeTheTurnBoundary() {
+        #expect(RealInferenceSession.checkpointPositions(
+                    promptTokenCount: 9_000,
+                    turnBoundary: 8_992) == [4_096, 8_192, 8_992])
+        #expect(RealInferenceSession.checkpointPositions(
+                    promptTokenCount: 4_265,
+                    turnBoundary: 4_256) == [4_096, 4_256])
+        #expect(RealInferenceSession.checkpointPositions(
+                    promptTokenCount: 4_000,
+                    turnBoundary: 3_968) == [3_968])
+        #expect(RealInferenceSession.checkpointPositions(
+                    promptTokenCount: 1_023,
+                    turnBoundary: nil) == [])
+    }
 }
 
 @Suite struct AppDiagnosticsPrefillAccountingTests {

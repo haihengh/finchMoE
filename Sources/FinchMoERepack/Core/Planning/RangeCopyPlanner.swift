@@ -47,9 +47,11 @@ public enum RangeCopyPlanner {
     static func plan(repackPlan: RepackPlan,
                      rangeChunkBytes: Int,
                      layoutMode: String = "identity",
-                     layoutOrderSha256: String? = nil) throws -> RangeCopyPlan {
+                     layoutOrderSha256: String? = nil,
+                     visionPayload: VisionPayloadWriter.Payload? = nil) throws -> RangeCopyPlan {
         var copies: [RangeCopy] = []
-        copies.reserveCapacity(repackPlan.resident.entries.count * 3)
+        copies.reserveCapacity(repackPlan.resident.entries.count * 3
+                               + (visionPayload?.placements.count ?? 0))
 
         for entry in repackPlan.resident.entries {
             copies.append(RangeCopy(shardID: entry.sourceWeight.shardPath,
@@ -88,11 +90,26 @@ public enum RangeCopyPlanner {
             }
         }
 
+        if let visionPayload {
+            let destination = outputRoot(for: repackPlan) + "/"
+                + VisionPayloadWriter.relativePath
+            let payloadBase = UInt64(8 + visionPayload.header.count)
+            for placement in visionPayload.placements {
+                copies.append(RangeCopy(
+                    shardID: placement.tensor.shardPath,
+                    sourceOffset: placement.tensor.absoluteOffset,
+                    size: placement.tensor.sizeBytes,
+                    destinationPath: destination,
+                    destinationOffset: payloadBase + placement.payloadOffset))
+            }
+        }
+
         try validateDestinationIntervals(copies, outputRoot: outputRoot(for: repackPlan))
         let coalesced = try coalesce(copies: copies, rangeChunkBytes: rangeChunkBytes)
         let indexData = try ResidentWriter.encodeIndex(plan: repackPlan.resident)
         let indexSha = hashData(indexData)
-        let expectedOutputs = expectedOutputList(for: repackPlan)
+        let expectedOutputs = expectedOutputList(for: repackPlan,
+                                                 visionPayload: visionPayload)
         let fingerprint = try canonicalFingerprint(
             copies: coalesced,
             outputRoot: outputRoot(for: repackPlan),
@@ -100,7 +117,8 @@ public enum RangeCopyPlanner {
             layoutMode: layoutMode,
             layoutOrderSha256: layoutOrderSha256,
             residentIndexSha256: indexSha,
-            expectedOutputs: expectedOutputs)
+            expectedOutputs: expectedOutputs,
+            includeVision: visionPayload != nil)
         let downloaded = coalesced.reduce(UInt64(0)) { $0 + $1.size }
         let copied = copies.reduce(UInt64(0)) { $0 + $1.size }
         return RangeCopyPlan(scalarCopies: copies,
@@ -199,7 +217,10 @@ public enum RangeCopyPlanner {
         (plan.resident.path as NSString).deletingLastPathComponent
     }
 
-    private static func expectedOutputList(for plan: RepackPlan) -> [RemoteExpectedOutput] {
+    private static func expectedOutputList(
+        for plan: RepackPlan,
+        visionPayload: VisionPayloadWriter.Payload? = nil
+    ) -> [RemoteExpectedOutput] {
         var outputs = [
             RemoteExpectedOutput(relativePath: "model_weights.bin",
                                  size: plan.resident.totalSize)
@@ -211,6 +232,11 @@ public enum RangeCopyPlanner {
                     relativePath: "packed_experts/" + ($0.path as NSString).lastPathComponent,
                     size: $0.fileSize)
             })
+        if let visionPayload {
+            outputs.append(RemoteExpectedOutput(
+                relativePath: VisionPayloadWriter.relativePath,
+                size: visionPayload.fileBytes))
+        }
         return outputs.sorted { $0.relativePath < $1.relativePath }
     }
 
@@ -245,11 +271,13 @@ public enum RangeCopyPlanner {
         layoutMode: String,
         layoutOrderSha256: String?,
         residentIndexSha256: String,
-        expectedOutputs: [RemoteExpectedOutput]
+        expectedOutputs: [RemoteExpectedOutput],
+        includeVision: Bool = false
     ) throws -> String {
         var writer = FingerprintWriter(domain: "FinchMoE.RemoteInstallPlan.v1")
         writer.append(UInt64(FinchJSON.versionMajor))
         writer.append(UInt64(FinchJSON.versionMinor))
+        writer.append(includeVision ? 1 : 0)
         writer.append(UInt64(rangeChunkBytes))
         writer.append(layoutMode)
         writer.append(layoutOrderSha256 ?? "")

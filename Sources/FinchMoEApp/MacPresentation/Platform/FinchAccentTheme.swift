@@ -1,12 +1,11 @@
 import SwiftUI
 
-/// The accent colors the iOS app offers.
+/// The accent colors both apps offer.
 ///
-/// The Mac app keeps `FinchMoEMacTheme.accentColor` (green) as its fixed
-/// accent; this list exists so the phone can repaint the shared views without
-/// forking them. Every case is a fixed sRGB triple rather than a system color,
-/// so a chosen theme renders identically in light and dark mode and does not
-/// drift with the device's accent setting.
+/// Every case is a fixed sRGB triple rather than a system color, so a chosen
+/// theme renders identically in light and dark mode and does not drift with
+/// the device's accent setting. The Mac shell injects the selection through
+/// `finchAccentColor`, just as the iOS shell does.
 public enum FinchAccentTheme: String, CaseIterable, Identifiable, Sendable {
     case darkBlue
     case green
@@ -20,9 +19,19 @@ public enum FinchAccentTheme: String, CaseIterable, Identifiable, Sendable {
     /// The `UserDefaults` key shared by the picker and the app shell.
     public static let storageKey = "finch.accent-theme"
 
-    /// Dark blue is the iOS default; green remains available as the historical
-    /// accent (and the Mac app's fixed color).
+    /// Dark blue is the iOS default. The Mac app keeps its historical green
+    /// when no choice has been saved yet.
     public static let `default`: FinchAccentTheme = .darkBlue
+
+    /// The initial accent for this platform. iOS starts on dark blue; the Mac
+    /// keeps the green both apps originally shipped with.
+    public static var platformDefault: FinchAccentTheme {
+        #if canImport(AppKit)
+        .green
+        #else
+        .default
+        #endif
+    }
 
     public var id: String { rawValue }
 
@@ -64,10 +73,9 @@ public enum FinchAccentTheme: String, CaseIterable, Identifiable, Sendable {
 
 /// The accent shared views read instead of calling the static theme directly.
 ///
-/// The default is the Mac app's existing green, so any view built outside the
-/// iOS shell (the Mac app, previews) is unchanged. The iOS root injects the
-/// user's selection here, which also makes SwiftUI re-render every reader when
-/// the picker changes.
+/// The default is the historical green so previews and isolated views stay
+/// stable. The Mac and iOS shells both inject the user's selection here; an
+/// `@AppStorage` change re-renders the shell and every reader of this value.
 private struct FinchAccentColorKey: EnvironmentKey {
     static let defaultValue: Color = FinchMoEMacTheme.accentColor
 }

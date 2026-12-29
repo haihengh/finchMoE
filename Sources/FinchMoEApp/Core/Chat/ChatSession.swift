@@ -93,6 +93,17 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
             .map({ $0.trimmingCharacters(in: .whitespaces) })
             .first(where: { !$0.isEmpty })
         else {
+            if let documents = first.documents, !documents.isEmpty {
+                let name = documents[0].name
+                    .split(whereSeparator: \.isNewline)
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty {
+                    return name.count > titleCharacterLimit
+                        ? String(name.prefix(titleCharacterLimit)) + "\u{2026}"
+                        : name
+                }
+            }
             if let count = first.attachments?.count, count > 0 {
                 return count == 1 ? "Image" : "\(count) Images"
             }

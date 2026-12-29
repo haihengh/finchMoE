@@ -77,6 +77,8 @@ import Foundation
         let config: [String: Any] = [
             "text_config": ["model_type": "qwen4_moe_text"],
         ]
-        #expect(GFTokenizerFamily.detect(configJSON: config) == .qwen3_6)
+        // Qwen4 has its own template (effort system turn, closed think
+        // block); it must not fall into the 3.6/3.8 handling family.
+        #expect(GFTokenizerFamily.detect(configJSON: config) == .qwen4)
     }
 }

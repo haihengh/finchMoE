@@ -21,6 +21,15 @@ import FinchMoE
         }
     }
 
+    /// The shared picker binds `allCases`, so this row is what both the Mac
+    /// and iOS Settings menu show. Pinned by label because that is the text
+    /// the user looks for when the Gemma vision install is missing.
+    @Test func gemmaVisionRowIsOfferedByThePicker() {
+        let labels = AppModelChoice.allCases.map(\.label)
+        #expect(labels.contains("Gemma 4 26B-A4B IT 4-bit (Vision)"))
+        #expect(AppModelChoice.allCases.contains(.gemma4_vision))
+    }
+
     @Test func shortNamesAreUnique() {
         let shortNames = AppModelChoice.allCases.map(\.descriptor.shortName)
         #expect(Set(shortNames).count == shortNames.count,
@@ -49,7 +58,8 @@ import FinchMoE
             #expect(rowDescriptors.contains(descriptor),
                     "\(descriptor.displayName) is installable but has no picker row")
         }
-        for choice in AppModelChoice.allCases where choice != .gemma4 {
+        for choice in AppModelChoice.allCases
+        where choice != .gemma4 && choice != .afm {
             #expect(AppModelInstallDescriptor.installable.contains(choice.descriptor),
                     "\(choice.label) has a picker row but is not installable")
         }
@@ -73,8 +83,11 @@ import FinchMoE
     /// derived from these names.
     @Test func installNamesMatchThePinnedLayout() {
         let expected: [(AppModelChoice, String)] = [
+            (.afm, "afm.apple-engine"),
             (.gemma4, "gemma4.finch"),
+            (.gemma4_vision, "gemma4-vision.finch"),
             (.qwen3_6, "Qwen3.6-35B-A3B-4bit.finch"),
+            (.qwen3_6_4bit_vision, "Qwen3.6-35B-A3B-4bit-vision.finch"),
             (.qwen3_6_3bit, "Qwen3.6-35B-A3B-3bit.finch"),
             (.qwen3_6_3bit_vision, "Qwen3.6-35B-A3B-3bit-vision.finch"),
             (.qwen4_4bit_vision, "Qwen4-35B-A3B-4bit-vision.finch"),
@@ -107,5 +120,39 @@ import FinchMoE
         }
         #expect(Set(expected.map { $0.1 }).count == expected.count,
                 "two rows share an install name")
+    }
+}
+
+extension AppModelChoiceTests {
+    /// The picker's shared order: grouped by technology family, vision rows
+    /// above their text siblings inside each group. Both apps read this
+    /// list, so a drift here reorders both pickers.
+    @Test func pickerOrderGroupsByTechAndSinksNonVisionRows() {
+        let ordered = AppModelChoice.pickerOrdered
+        #expect(ordered.count == AppModelChoice.allCases.count)
+
+        // Group titles appear in tech order, and each row sits inside its
+        // own family's run.
+        var seenTitles: [String] = []
+        var lastGroup: String?
+        for choice in ordered {
+            if choice.techGroup != lastGroup {
+                seenTitles.append(choice.techGroup)
+                lastGroup = choice.techGroup
+            }
+            #expect(choice.techGroup == seenTitles.last)
+        }
+        #expect(seenTitles == ["Apple", "Qwen 4", "Qwen 3.8", "Qwen 3.6", "Gemma 4"])
+
+        // Inside each family run, every vision row precedes every text row.
+        for title in seenTitles {
+            let family = ordered.filter { $0.techGroup == title }
+            let lastVision = family.lastIndex { $0.descriptor.requiresVision }
+            let firstText = family.firstIndex { !$0.descriptor.requiresVision }
+            if let lastVision, let firstText {
+                #expect(lastVision < firstText,
+                        "\(title): a non-vision row precedes a vision row")
+            }
+        }
     }
 }

@@ -36,16 +36,25 @@ public enum GFTokenizerError: Error, CustomStringConvertible {
 public enum GFTokenizerFamily: String, Sendable, Equatable {
     case gemma4
     case qwen3_6
+    /// Qwen4-35B-A3B: the 3.8 vocabulary but the Qwen4 chat template —
+    /// an effort system turn and `<think></think>` framing.
+    case qwen4
 
     /// Detected from a model config's `model_type` (text_config nested).
     static func detect(configJSON: [String: Any]) -> GFTokenizerFamily {
         let root = configJSON
         let tc = (root["text_config"] as? [String: Any]) ?? root
         let mt = (tc["model_type"] as? String) ?? ""
+        // Qwen4-35B-A3B (`qwen4_moe`) shares the 3.8 vocabulary but has its
+        // own chat template (an effort system turn and `<think></think>`
+        // framing), so it gets its own family.
+        if mt.contains("qwen4_moe") {
+            return .qwen4
+        }
         // Qwen3.8-Flash-Next (qwen4_exp_text) shares the 3.6 tokenizer
         // byte-for-byte, so it lands in the same qwen3_6 handling family.
         if mt.contains("qwen3_5_moe") || mt.contains("qwen3.6") || mt.contains("qwen3_6")
-            || mt.contains("qwen4_exp") || mt.contains("qwen4_moe") {
+            || mt.contains("qwen4_exp") {
             return .qwen3_6
         }
         return .gemma4
@@ -145,7 +154,7 @@ public struct GFTokenizer: @unchecked Sendable {
             }
             bos = b
             pad = tokenizer.convertTokenToId("<pad>") ?? eos
-        case .qwen3_6:
+        case .qwen3_6, .qwen4:
             // Qwen 3.6 has no standalone bos_token; the model config uses
             // <|endoftext|> (248044) as bos/pad/eos_token_id.
             let endoftext = tokenizer.convertTokenToId("<|endoftext|>") ?? eos
@@ -182,7 +191,7 @@ public struct GFTokenizer: @unchecked Sendable {
             self.channelEndID = Int32(channelEnd)
             self.stopTokenIDs = [self.eosID, self.endOfTurnID, self.toolResponseID]
             self.vocabSize = 262_144
-        case .qwen3_6:
+        case .qwen3_6, .qwen4:
             // Qwen 3.6 special tokens (checkpoint tokenizer): <|endoftext|>
             // = 248044 (the model config's bos/pad/eos_token_id), <|im_start|>
             // = 248045, <|im_end|> = 248046 (the tokenizer config's eos_token).
@@ -299,6 +308,12 @@ public struct GFTokenizer: @unchecked Sendable {
             // answers directly. A bare "assistant\n" (no think block) is
             // out of distribution for this model and degenerates.
             s += "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        case .qwen4:
+            // Thinking off: the generation prompt is the opened and already
+            // closed think block, with NO trailing newline — the model's
+            // answer starts immediately after `</think>`. A trailing
+            // newline here is what upstream renders, so keep it exact.
+            s += "<|im_start|>assistant\n<think></think>"
         }
         return s
     }
@@ -308,6 +323,16 @@ public struct GFTokenizer: @unchecked Sendable {
     /// prompt's token prefix — the tail lives at the end, not here.
     public func applyChatTemplateBody(_ messages: [Message]) throws -> String {
         var s = ""
+        switch family {
+        case .gemma4, .qwen3_6:
+            s = ""
+        case .qwen4:
+            // Qwen4's template (thinking off) opens with the reasoning-effort
+            // system turn before any conversation message. Without it the
+            // model is out of distribution — it drifts into emitting literal
+            // `</think>` tags and repeats its answer (the observed loop).
+            s = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        }
         for (index, message) in messages.enumerated() {
             guard let rawContent = message.content else {
                 throw GFTokenizerError.invalidChatTemplate("text-only messages require content")
@@ -324,6 +349,17 @@ public struct GFTokenizer: @unchecked Sendable {
                 // Qwen role names: user / assistant / system pass through.
                 let role = message.role == .developer ? "system" : message.role.rawValue
                 s += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n"
+            case .qwen4:
+                // The template renders a caller's system/developer message as
+                // a system turn after the effort line, an assistant turn
+                // inside an empty think block, and a user turn plainly.
+                let role = message.role == .developer ? "system" : message.role.rawValue
+                if role == "assistant" {
+                    s += "<|im_start|>assistant\n<think></think>" + content
+                        + "<|im_end|>\n"
+                } else {
+                    s += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n"
+                }
             }
         }
         return s
@@ -395,6 +431,14 @@ public struct GFTokenizer: @unchecked Sendable {
                 "\n<|im_start|>user\n\(content)<|im_end|>\n"
                     + "<|im_start|>assistant\n<think>\n\n</think>\n\n",
                 addBOS: false)
+        case .qwen4:
+            // The Qwen4 form of the same continuation: the new user turn,
+            // then the opened-and-closed think block with no trailing
+            // newline. Keep in step with `.qwen4` in `applyChatTemplate`.
+            return [endOfTurnID] + encode(
+                "\n<|im_start|>user\n\(content)<|im_end|>\n"
+                    + "<|im_start|>assistant\n<think></think>",
+                addBOS: false)
         }
     }
 
@@ -404,10 +448,42 @@ public struct GFTokenizer: @unchecked Sendable {
         incomingMessages: [Message],
         tools: [FunctionDefinition]
     ) throws -> [Int32] {
+        let full = try encodeToolChat(messages: incomingMessages, tools: tools)
+        if family == .qwen3_6 {
+            // Qwen's native tool call is plain XML text, not Gemma's special
+            // tool tokens (toolCallStartID/End and toolResponseID are -1 for
+            // this family). The template introduces the tool result with the
+            // assistant turn's own <|im_end|>, then <|im_start|>user and
+            // <tool_response>. Anchor on that exact intro in the rendered
+            // prompt; whatever the model emitted as an uncommitted terminal
+            // boundary is skipped and the template's intro is prefilled.
+            let intro = encode(
+                "<|im_end|>\n<|im_start|>user\n<tool_response>\n",
+                addBOS: false)
+            let matches = full.subsequenceStartIndices(matching: intro)
+            guard let start = matches.last else {
+                throw GFTokenizerError.invalidChatTemplate(
+                    "qwen tool-result continuation boundary is missing")
+            }
+            return Array(full[start...])
+        }
+        if family == .qwen4 {
+            // Qwen4's template renders a tool message as its own
+            // <|im_start|>tool turn (not a user turn with <tool_response>),
+            // so the continuation anchors on the tool turn's opening.
+            let intro = encode(
+                "<|im_end|>\n<|im_start|>tool\n",
+                addBOS: false)
+            let matches = full.subsequenceStartIndices(matching: intro)
+            guard let start = matches.last else {
+                throw GFTokenizerError.invalidChatTemplate(
+                    "qwen4 tool-result continuation boundary is missing")
+            }
+            return Array(full[start...])
+        }
         let prefix = try encodeToolChat(
             messages: cachedMessages + [assistant],
             tools: tools)
-        let full = try encodeToolChat(messages: incomingMessages, tools: tools)
         let callCount = assistant.toolCalls.count
         let starts = prefix.indices.filter { prefix[$0] == toolCallStartID }
         guard callCount > 0, starts.count >= callCount,
@@ -424,6 +500,8 @@ public struct GFTokenizer: @unchecked Sendable {
         }
         let suffixStart = matches[0] + callSequence.count
         let suffix = Array(full[suffixStart...])
+        // Qwen returned above; Gemma's template closes a tool call with the
+        // tool-response token, so the continuation must start there.
         guard suffix.first == toolResponseID else {
             throw GFTokenizerError.invalidChatTemplate(
                 "tool-result continuation does not begin at the KV boundary")

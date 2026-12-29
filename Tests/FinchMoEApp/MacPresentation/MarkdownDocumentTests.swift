@@ -1,3 +1,4 @@
+import FinchMoEAppCore
 import Foundation
 import Testing
 @testable import FinchMoEMacPresentation
@@ -311,6 +312,455 @@ import Testing
         #expect(!MarkdownDocument.parse("").usedRawFallback)
     }
 
+    @Test func chartFencesBecomeChartBlocks() {
+        let source = """
+        Here is the trend.
+
+        ```finch-chart
+        {"type":"bar","title":"Sales","series":[{"name":"Sales","points":[{"x":"2023","y":10}]}]}
+        ```
+
+        Sales rose.
+        """
+        let document = MarkdownDocument.parse(source)
+        let charts = document.blocks.compactMap { block -> String? in
+            if case .chart(let raw) = block { return raw }
+            return nil
+        }
+        #expect(charts.count == 1)
+        #expect(charts[0].contains("\"type\":\"bar\""))
+        #expect(document.blocks.contains { block in
+            if case .paragraph(let text) = block {
+                return String(text.characters).contains("Here is the trend")
+            }
+            return false
+        })
+    }
+
+    @Test func anUnclosedChartFenceWithTrailingProseStaysACodeBlock() {
+        let source = """
+        Before.
+
+        ```finch-chart
+        {"type":"bar","series":[{"points":[{"x":"2023","y":10}]}]}
+
+        After.
+        """
+        let document = MarkdownDocument.parse(source)
+        let hasChart = document.blocks.contains { block in
+            if case .chart = block { return true }
+            return false
+        }
+        let hasCode = document.blocks.contains { block in
+            if case .code(let code) = block { return code.contains("\"type\"") }
+            return false
+        }
+        #expect(!hasChart)
+        #expect(hasCode)
+    }
+
+    /// A reply that stops right after its chart JSON (no closing fence) can
+    /// still draw the chart once the object is complete.
+    @Test func anUnclosedChartFenceWithCompleteJSONRenders() {
+        let source = """
+        ```finch-chart
+        {"type":"bar","series":[{"points":[{"x":"2023","y":10}]}]}
+        """
+        let document = MarkdownDocument.parse(source)
+        #expect(document.blocks.count == 1)
+        if document.blocks.count == 1, case .chart = document.blocks[0] {
+        } else {
+            Issue.record("Expected a chart block")
+        }
+    }
+
+    /// JSON fences are what the model often writes instead of the requested
+    /// tag. Recover one that was cut off after its last complete point.
+    @Test func aTruncatedJSONFenceRecoversAChart() {
+        let source = """
+        ```json
+        {"type":"line","title":"Birth Rate","series":[{"name":"US","points":[{"x":1940,"y":18},{"x":1950,"y":25}]},{"name":"DE","points":[{"x":1940,"y":18},{"x":1950,"y":16}]}]
+        """
+        let document = MarkdownDocument.parse(source)
+        let hasChart = document.blocks.contains { block in
+            if case .chart = block { return true }
+            return false
+        }
+        #expect(hasChart)
+    }
+
+    @Test func aJSONFenceMatchingTheChartSchemaIsRecognized() {
+        let source = """
+        ```json
+        {"type":"line","series":[{"points":[{"x":"2023","y":10},{"x":"2024","y":12}]}]}
+        ```
+        """
+        let document = MarkdownDocument.parse(source)
+        #expect(document.blocks.count == 1)
+        if case .chart(let raw) = document.blocks[0] {
+            #expect(raw.contains("\"type\":\"line\""))
+        } else {
+            Issue.record("Expected a chart block")
+        }
+    }
+
+    @Test func htmlFencesBecomeHTMLBlocks() {
+        let source = """
+        Here is a page.
+
+        ```html
+        <!doctype html>
+        <h1>Hello</h1>
+        ```
+
+        Open it.
+        """
+        let document = MarkdownDocument.parse(source)
+        let html = document.blocks.compactMap { block -> String? in
+            if case .html(let value) = block { return value }
+            return nil
+        }
+        #expect(html.count == 1)
+        #expect(html[0].contains("<h1>Hello</h1>"))
+    }
+
+    @Test func svgFencesBecomeSVGBlocksAndGetAPreviewDocument() throws {
+        let source = """
+        Here is the logo.
+
+        ```svg
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 160">
+          <text x="10" y="100">PHECDA</text>
+        </svg>
+        ```
+        """
+        let document = MarkdownDocument.parse(source)
+        let svg = document.blocks.compactMap { block -> String? in
+            if case .svg(let value) = block { return value }
+            return nil
+        }
+        #expect(svg.count == 1)
+        #expect(svg[0].contains("PHECDA"))
+        let preview = try #require(svg.first)
+        let html = MarkdownDocument.svgPreviewHTML(preview)
+        #expect(html.contains("<svg"))
+        #expect(html.contains("PHECDA"))
+        #expect(html.contains("background: #ffffff"))
+        #expect(MarkdownDocument.lastRenderableHTML(in: source)?.contains("<svg") == true)
+    }
+
+    @Test func emptyHTMLSnippetExamplesDoNotBecomeBlankPreviews() {
+        let source = """
+        ```html
+        <div style="background: white; color: black;">
+          <!-- Logo appears BLACK -->
+        </div>
+        ```
+        """
+        let document = MarkdownDocument.parse(source)
+        #expect(!document.blocks.contains { block in
+            if case .html = block { return true }
+            return false
+        })
+    }
+
+    @Test func anUnclosedHTMLFenceStaysCode() {
+        let source = """
+        ```html
+        <!doctype html>
+        <h1>Hello</h1>
+        """
+        let document = MarkdownDocument.parse(source)
+        let hasHTML = document.blocks.contains { block in
+            if case .html = block { return true }
+            return false
+        }
+        #expect(!hasHTML)
+    }
+
+    @Test func lastClosedHTMLFenceFindsTheStreamingPage() {
+        let source = """
+        Let me build that.
+
+        ```html
+        <!doctype html>
+        <h1>Hello</h1>
+        ```
+
+        And one more thing…
+        """
+        #expect(MarkdownDocument.lastClosedHTMLFence(in: source)
+               == "<!doctype html>\n<h1>Hello</h1>")
+    }
+
+    @Test func lastClosedHTMLFencePrefersTheMostRecentPage() {
+        let source = """
+        ```html
+        first
+        ```
+
+        ```htm
+        second
+        ```
+        """
+        #expect(MarkdownDocument.lastClosedHTMLFence(in: source) == "second")
+    }
+
+    @Test func lastClosedHTMLFenceIgnoresUnclosedFences() {
+        let source = """
+        ```html
+        <h1>still streaming
+        """
+        #expect(MarkdownDocument.lastClosedHTMLFence(in: source) == nil)
+    }
+
+    @Test func lastClosedHTMLFenceIgnoresOtherLanguages() {
+        let source = """
+        ```swift
+        let page = "<html>"
+        ```
+        """
+        #expect(MarkdownDocument.lastClosedHTMLFence(in: source) == nil)
+    }
+
+    @Test func lastClosedHTMLFenceTreatsTildeFencesTheSame() {
+        let source = """
+        ~~~html
+        <h1>Tilde page</h1>
+        ~~~
+        """
+        #expect(MarkdownDocument.lastClosedHTMLFence(in: source)
+               == "<h1>Tilde page</h1>")
+    }
+
+    @Test func aFencelessHTMLDocumentBecomesAnHTMLBlock() {
+        let source = """
+        Here is the page.
+
+        <!DOCTYPE html>
+        <html><head><title>Page</title></head>
+        <body><h1>Hello</h1></body>
+        </html>
+
+        Enjoy it.
+        """
+        let document = MarkdownDocument.parse(source)
+        let html = document.blocks.compactMap { block -> String? in
+            if case .html(let value) = block { return value }
+            return nil
+        }
+        #expect(html.count == 1)
+        #expect(html[0].contains("<h1>Hello</h1>"))
+        // The surrounding prose survives as paragraphs, not part of the page.
+        let paragraphs = document.blocks.compactMap { block -> String? in
+            if case .paragraph(let text) = block {
+                return String(text.characters)
+            }
+            return nil
+        }
+        #expect(paragraphs.contains { $0.contains("Here is the page") })
+        #expect(paragraphs.contains { $0.contains("Enjoy it") })
+    }
+
+    @Test func anIncompleteFencelessDocumentStaysProse() {
+        let source = """
+        <!DOCTYPE html>
+        <html><body><h1>still writing
+        """
+        let document = MarkdownDocument.parse(source)
+        let hasHTML = document.blocks.contains { block in
+            if case .html = block { return true }
+            return false
+        }
+        #expect(!hasHTML)
+    }
+
+    /// The long-scene case: the token cap cuts the answer mid-document, no
+    /// `</html>` ever arrives. The rest of the message is the page, and
+    /// browsers render truncated HTML, so it lifts — the alternative is a
+    /// wall of unrendered code.
+    @Test func aTruncatedFencelessDocumentAtTheEndStillRenders() {
+        let source = """
+        Here is the scene:
+
+        <!DOCTYPE html>
+        <html><head>
+        <script>
+        const scene = new THREE.S
+        """
+        let document = MarkdownDocument.parse(source)
+        let html = document.blocks.compactMap { block -> String? in
+            if case .html(let value) = block { return value }
+            return nil
+        }
+        #expect(html.count == 1)
+        #expect(html[0].contains("const scene = new THREE.S"))
+        // The intro line stays prose.
+        let paragraphs = document.blocks.compactMap { block -> String? in
+            if case .paragraph(let text) = block {
+                return String(text.characters)
+            }
+            return nil
+        }
+        #expect(paragraphs.contains { $0.contains("Here is the scene") })
+    }
+
+    /// A prose sentence that merely names the tags carries no structural
+    /// markup and must not become a page.
+    @Test func aProseMentionOfHTMLTagsStaysProse() {
+        let source = """
+        Remember that <html> and <body> wrap every page.
+        """
+        let document = MarkdownDocument.parse(source)
+        let hasHTML = document.blocks.contains { block in
+            if case .html = block { return true }
+            return false
+        }
+        #expect(!hasHTML)
+    }
+
+    /// The streaming scanner requires a closed document: an incomplete one
+    /// changes with every token, and a live preview would reload endlessly.
+    @Test func lastRenderableHTMLDoesNotReportAnIncompleteDocument() {
+        let source = """
+        <!DOCTYPE html>
+        <html><head><script>
+        const scene = new THREE.S
+        """
+        #expect(MarkdownDocument.lastRenderableHTML(in: source) == nil)
+    }
+
+    @Test func aLowercaseDoctypeStartsAFencelessDocument() {
+        let source = """
+        <!doctype html>
+        <html><body>ok</body>
+        </html>
+        """
+        let document = MarkdownDocument.parse(source)
+        let hasHTML = document.blocks.contains { block in
+            if case .html = block { return true }
+            return false
+        }
+        #expect(hasHTML)
+    }
+
+    /// The model's recurring shape: an intro, a `File: name.html` line, the
+    /// complete document, then a prose rundown. The doc must lift and both
+    /// prose parts must survive.
+    @Test func aFileHeadedFencelessDocumentLiftsAndKeepsTheRundown() {
+        let source = """
+        I'll create a standalone Three.js beach scene.
+
+        File: beach-scene.html
+
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><script>
+        const scene = new THREE.Scene();
+        </script></head>
+        <body><canvas id="c"></canvas></body>
+        </html>
+
+        What's in the scene:
+
+        Element    Details
+        Sky    gradient shader
+        Ocean    256x256 waves
+        """
+        let document = MarkdownDocument.parse(source)
+        let html = document.blocks.compactMap { block -> String? in
+            if case .html(let value) = block { return value }
+            return nil
+        }
+        #expect(html.count == 1)
+        #expect(html[0].contains("new THREE.Scene()"))
+        #expect(!html[0].contains("What's in the scene"))
+        let paragraphs = document.blocks.compactMap { block -> String? in
+            if case .paragraph(let text) = block {
+                return String(text.characters)
+            }
+            return nil
+        }
+        #expect(paragraphs.contains { $0.contains("File: beach-scene.html") })
+        #expect(paragraphs.contains { $0.contains("What's in the scene") })
+    }
+
+    @Test func lastRenderableHTMLFindsTheStreamingBareDocument() {
+        let source = """
+        Sure, here it is:
+
+        <!DOCTYPE html>
+        <html><body><h1>Live</h1></body>
+        </html>
+        """
+        #expect(MarkdownDocument.lastRenderableHTML(in: source)
+               == "<html><body><h1>Live</h1></body>")
+    }
+
+    @Test func lastRenderableHTMLPrefersWhicheverPageEndsLast() {
+        let fenced = """
+        ```html
+        <p>first</p>
+        ```
+
+        <!DOCTYPE html>
+        <html><body>second</body>
+        </html>
+        """
+        #expect(MarkdownDocument.lastRenderableHTML(in: fenced)
+               == "<html><body>second</body>")
+
+        let bareThenFenced = """
+        <!DOCTYPE html>
+        <html><body>first</body>
+        </html>
+
+        ```html
+        <p>second</p>
+        ```
+        """
+        #expect(MarkdownDocument.lastRenderableHTML(in: bareThenFenced)
+               == "<p>second</p>")
+    }
+
+    @Test func finchFileFencesBecomeFileEdits() {
+        let source = """
+        I can build that.
+
+        ```finch-file path=index.html
+        <!doctype html>
+        <h1>Hi</h1>
+        ```
+        """
+        let document = MarkdownDocument.parse(source)
+        let edits = document.blocks.compactMap { block -> FinchFileEdit? in
+            if case .fileEdit(let edit) = block { return edit }
+            return nil
+        }
+        #expect(edits.count == 1)
+        #expect(edits[0].path == "index.html")
+        #expect(edits[0].content.contains("<h1>Hi</h1>"))
+    }
+
+    @Test func aFileEditCanUseAFourBacktickFence() {
+        let source = """
+        ````finch-file path=README.md
+        # Demo
+
+        ```swift
+        print("hi")
+        ```
+        ````
+        """
+        let document = MarkdownDocument.parse(source)
+        let edits = document.blocks.compactMap { block -> FinchFileEdit? in
+            if case .fileEdit(let edit) = block { return edit }
+            return nil
+        }
+        #expect(edits.count == 1)
+        #expect(edits[0].content.contains("```swift"))
+    }
+
     private func describe(_ block: MarkdownDocument.Block) -> String {
         switch block {
         case .paragraph(let text):
@@ -319,6 +769,14 @@ import Testing
             return "heading\(level):\(String(text.characters))"
         case .code(let code):
             return "code:\(code)"
+        case .chart(let spec):
+            return "chart:\(spec)"
+        case .html(let html):
+            return "html:\(html)"
+        case .svg(let svg):
+            return "svg:\(svg)"
+        case .fileEdit(let edit):
+            return "file:\(edit.path)"
         case .quote(let text):
             return "quote:\(String(text.characters))"
         case .listItem(let marker, let indent, let text):

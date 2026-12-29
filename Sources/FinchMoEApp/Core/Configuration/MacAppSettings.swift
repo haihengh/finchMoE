@@ -15,6 +15,9 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     var topP: Double = 0.95
     var prefillEnabled: Bool = true
     var prefillChunkTokens: Int = RuntimeConfiguration.defaultPrefillChunkTokens
+    /// The Phase 1 planner picks the chunk per request; the chunk above is
+    /// the baseline it has to beat.
+    var prefillAuto: Bool = false
     var expertCachePolicy: AppExpertCachePolicy = .lfu
     /// Whether chat turns may resume from the previous turn's KV cache.
     /// Live: unlike the runtime options above, flipping it needs no reload.
@@ -42,6 +45,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         case topP
         case prefillEnabled
         case prefillChunkTokens
+        case prefillAuto
         case expertCachePolicy
         case promptReuseEnabled
         case modelVerification
@@ -61,6 +65,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
          topP: Double = 0.95,
          prefillEnabled: Bool = true,
          prefillChunkTokens: Int = RuntimeConfiguration.defaultPrefillChunkTokens,
+         prefillAuto: Bool = false,
          expertCachePolicy: AppExpertCachePolicy = .lfu,
          promptReuseEnabled: Bool = true,
          modelVerification: AppModelVerification = .automatic,
@@ -78,6 +83,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         self.topP = topP
         self.prefillEnabled = prefillEnabled
         self.prefillChunkTokens = prefillChunkTokens
+        self.prefillAuto = prefillAuto
         self.expertCachePolicy = expertCachePolicy
         self.promptReuseEnabled = promptReuseEnabled
         self.modelVerification = modelVerification
@@ -101,6 +107,8 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         prefillChunkTokens = try container.decodeIfPresent(
             Int.self, forKey: .prefillChunkTokens)
             ?? RuntimeConfiguration.defaultPrefillChunkTokens
+        prefillAuto = try container.decodeIfPresent(
+            Bool.self, forKey: .prefillAuto) ?? false
         // Raw-string decode for the same reason as `modelVerification`: an
         // unrecognized value must fall back, not reset every other setting.
         expertCachePolicy = (try container.decodeIfPresent(

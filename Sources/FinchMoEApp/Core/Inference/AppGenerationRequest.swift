@@ -64,6 +64,12 @@ public struct AppGenerationRequest: Equatable, Sendable {
     /// Live, unlike `runtimeOptions`: flipping it takes effect on the next
     /// message and does not force a model reload.
     public var promptReuseEnabled: Bool
+    /// When set, this turn forks the last reply from a captured reply page at
+    /// this absolute KV position instead of rendering a new prompt: the
+    /// session restores the page's state and samples the saved logits row, so
+    /// no prefill runs. `prompt` is display-only in this mode (the visible
+    /// reply text before the page) and `history` is ignored.
+    public var replyPagePosition: Int?
 
     public init(modelDirectory: URL,
                 prompt: String,
@@ -76,7 +82,8 @@ public struct AppGenerationRequest: Equatable, Sendable {
                 topP: Float? = 0.95,
                 repetitionPenalty: Float = 1.0,
                 runtimeOptions: AppRuntimeOptions = AppRuntimeOptions(),
-                promptReuseEnabled: Bool = true) {
+                promptReuseEnabled: Bool = true,
+                replyPagePosition: Int? = nil) {
         self.modelDirectory = modelDirectory
         self.prompt = prompt
         self.images = images
@@ -89,6 +96,7 @@ public struct AppGenerationRequest: Equatable, Sendable {
         self.repetitionPenalty = repetitionPenalty
         self.runtimeOptions = runtimeOptions
         self.promptReuseEnabled = promptReuseEnabled
+        self.replyPagePosition = replyPagePosition
     }
 
     public var isPureGreedy: Bool {
@@ -130,6 +138,16 @@ public struct AppGenerationRequest: Equatable, Sendable {
             guard turn.images.count <= AppImageAttachment.maximumImagesPerTurn else {
                 throw AppInferenceError.invalidRequest(
                     "At most \(AppImageAttachment.maximumImagesPerTurn) images can be attached to one message.")
+            }
+        }
+        if let replyPagePosition {
+            guard replyPagePosition > 0 else {
+                throw AppInferenceError.invalidRequest(
+                    "A reply-page regenerate needs a positive token position.")
+            }
+            guard images.isEmpty, !history.contains(where: { !$0.images.isEmpty }) else {
+                throw AppInferenceError.invalidRequest(
+                    "A reply-page regenerate cannot carry images.")
             }
         }
         let totalImageBytes = (images + history.flatMap(\.images))

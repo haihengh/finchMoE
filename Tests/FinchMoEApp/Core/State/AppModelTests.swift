@@ -13,7 +13,9 @@ import Testing
         #expect(request.temperature == 0.2)
         #expect(request.topK == 64)
         #expect(request.topP == 0.95)
-        #expect(request.maxNewTokens == 4_096)
+        // The default answer budget is the bounded cap, not the whole
+        // context: a degenerating model must not loop for the full window.
+        #expect(request.maxNewTokens == 8_192)
         #expect(request.repetitionPenalty == 1)
         #expect(!request.isPureGreedy)
         #expect(request.runtimeOptions.expertCacheSlots == 16)
@@ -105,7 +107,10 @@ import Testing
         model.promptText = "go"
         model.maxContextTokens = AppContextLengthOption.sixtyFourK.tokens
 
-        #expect(try model.makeRequest().maxNewTokens == AppContextLengthOption.sixtyFourK.tokens)
+        // The selected context raises the ceiling, but the default answer
+        // budget stays at the bounded cap; the client then clamps it against
+        // context − prompt at generation time.
+        #expect(try model.makeRequest().maxNewTokens == 8_192)
     }
 
     @MainActor
@@ -243,14 +248,21 @@ import Testing
 
     @MainActor
     @Test func cancelAfterPartialOutputCanBeCleared() async throws {
-        let client = MockInferenceClient(response: "one two three four five", tokenDelayNanos: 20_000_000)
+        // 10 tokens at 100 ms each: a full second of output, so the cancel
+        // below lands mid-decode even when the suite runs under load (a
+        // 20 ms delay let the mock finish all ten tokens before the test
+        // could reach `cancel`, which is how this flaked).
+        let client = MockInferenceClient(response: "one two three four five", tokenDelayNanos: 100_000_000)
         client.prefillSteps = 0
         let model = readyModel(client: client)
         model.promptText = "stop after token"
         model.maxNewTokensOverride = 10
         model.run()
 
-        for _ in 0..<200 where model.liveTokenCount == 0 {
+        // The 200-iteration budget raced the mock's 20 ms token delays when
+        // the suite runs under load; the loop exits as soon as the first
+        // token lands either way.
+        for _ in 0..<2_000 where model.liveTokenCount == 0 {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
 
@@ -278,13 +290,19 @@ import Testing
 
     @MainActor
     @Test func cancelDuringPrefillKeepsPromptSnapshotUntilClear() async throws {
-        let client = MockInferenceClient(response: "unused", tokenDelayNanos: 1_000_000)
+        // 20 prefill steps at 50 ms each: a full second of prefill, so the
+        // cancel below lands mid-prefill even when the suite runs under load
+        // (a 1 ms step delay let the mock finish prefill before the test
+        // could reach `cancel`, which is how this flaked).
+        let client = MockInferenceClient(response: "unused", tokenDelayNanos: 50_000_000)
         client.prefillSteps = 20
         let model = readyModel(client: client)
         model.promptText = "prefill prompt"
         model.run()
 
-        for _ in 0..<200 where model.livePrefillDone == 0 {
+        // Same load-robustness note as the cancel-after-partial test: the
+        // loop exits as soon as prefill reports a token.
+        for _ in 0..<2_000 where model.livePrefillDone == 0 {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
 

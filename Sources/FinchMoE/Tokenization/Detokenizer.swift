@@ -53,7 +53,7 @@ struct GFDetokenizer {
         switch family {
         case .gemma4:
             return pushByteFallback(id)
-        case .qwen3_6:
+        case .qwen3_6, .qwen4:
             return pushByteLevel(id)
         }
     }
@@ -62,7 +62,7 @@ struct GFDetokenizer {
         switch family {
         case .gemma4:
             return flushByteFallback()
-        case .qwen3_6:
+        case .qwen3_6, .qwen4:
             return flushByteLevel()
         }
     }

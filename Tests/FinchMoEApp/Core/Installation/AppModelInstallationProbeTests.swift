@@ -155,6 +155,35 @@ import FinchMoE
         }
     }
 
+    /// Gemma has no pinned resident digest, so its vision row is identified by
+    /// the source hash plus the manifest's `vision/` file set. A text-only
+    /// Gemma install must keep resolving to `.default`; a vision install must
+    /// resolve to the new row and satisfy it.
+    @Test func gemmaVisionInstallResolvesToTheVisionRow() throws {
+        let vision = try makeCompleteModelInstall(
+            "gemma-vision",
+            descriptor: .gemma4_vision)
+        defer { try? FileManager.default.removeItem(at: vision) }
+
+        #expect(AppModelInstallationProbe.matchingDescriptor(at: vision)
+            == .gemma4_vision)
+        #expect(AppModelInstallationProbe.status(
+            at: vision, descriptor: .gemma4_vision) == .complete)
+
+        let text = try makeCompleteModelInstall(
+            "gemma-text",
+            descriptor: .default)
+        defer { try? FileManager.default.removeItem(at: text) }
+
+        #expect(AppModelInstallationProbe.matchingDescriptor(at: text)
+            == .default)
+        guard case .partial = AppModelInstallationProbe.status(
+            at: text, descriptor: .gemma4_vision) else {
+            Issue.record("a text Gemma install satisfied the vision row")
+            return
+        }
+    }
+
     @Test func visionInstallWithAMissingPayloadIsPartial() throws {
         let url = try makeCompleteModelInstall(
             "vision-missing",
@@ -230,7 +259,11 @@ import FinchMoE
         for descriptor in AppModelInstallDescriptor.installable {
             #expect(!descriptor.sourceIndexSHA256.isEmpty,
                     "\(descriptor.displayName) has no source hash to match on")
-            #expect(descriptor.weightsSHA256?.isEmpty == false,
+            // Gemma pins no resident digest: its source hash plus the vision
+            // capability axis is the identity, because the text and vision
+            // installs are the same repack output apart from `vision/`.
+            #expect(descriptor.weightsSHA256?.isEmpty == false
+                        || descriptor.architecture.isGemma4,
                     "\(descriptor.displayName) pins no weights digest; the scan cannot tell it apart from an architecture twin")
             #expect(descriptor.routedExpertBits != nil,
                     "\(descriptor.displayName) pins no expert width; the scan cannot tell it apart from a width twin")
@@ -243,7 +276,7 @@ import FinchMoE
         #expect(Set(identities).count == identities.count,
                 "two descriptors share a weights digest, width and vision capability; the scan cannot tell them apart")
         for expected: AppModelInstallDescriptor in [
-            .qwen3_6, .qwen3_6_3bit, .qwen3_6_3bit_vision,
+            .qwen3_6, .qwen3_6_4bit_vision, .qwen3_6_3bit, .qwen3_6_3bit_vision,
             .qwen4_4bit_vision, .qwen4_3bit_vision,
             .qwen3_6_abliterated, .qwen3_6_abliterated_vision,
             .qwen3_6_abliterated_3bit, .qwen3_6_abliterated_3bit_vision,

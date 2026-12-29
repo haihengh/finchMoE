@@ -584,6 +584,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     private var activeMRoPESection: [Int]?
     /// The same timeline packed as three UInt32 per cell for the pool kernel.
     private var multimodalPositionBuffer: MTLBuffer?
+    /// Per-token image-block bounds for Gemma's sliding-layer bidirectional
+    /// attention. Nil for text-only runs and Qwen (which has no such mask).
+    private var multimodalVisionMask: PrefillVisionMask?
 
     /// Per-instance head and RDADVISE modes. The fused head (default) folds
     /// RMSNorm + lm_head into one kernel that skips the 512 KB logits write and
@@ -642,7 +645,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                      maxContext: maxContext,
                                      fp16RingEnabled: useFP16Ring,
                                      slidingWindow: cfg.slidingWindow,
-                                     maxPrefillChunkTokens: PrefillRuntimeConfig.maxChunkTokens,
+                                     maxPrefillChunkTokens: runtimeConfiguration.prefillChunkTokens,
                                      storageMode: runtimeConfiguration.kvStorageMode)
         if runtimeConfiguration.kvStorageMode == .int8 {
             // Only the Qwen 3.6 prefill and decode bodies quantize on write and
@@ -1104,6 +1107,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         activeMRoPEPositions = nil
         activeMRoPESection = nil
         multimodalPositionBuffer = nil
+        multimodalVisionMask = nil
         // The GDN recurrent/conv states are part of the KV-cache-style
         // persistent state — zeroed here, NOT in resetTransientState(), which
         // also runs on continuation and must keep the state intact.
@@ -1885,47 +1889,95 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             && tokens.count >= Model.prefillRingMinTokens
         defer { prefillRingActive = previousRing }
         if let multimodal {
-            try validateMultimodal(multimodal, tokenCount: tokens.count)
+            try validateMultimodal(multimodal, tokenCount: tokens.count,
+                                   chunkTokens: config.chunkTokens)
             guard startPosition == 0 else {
                 throw PrefillError.multimodalUnsupported(
                     "a multimodal prefill must start at position 0")
             }
-            var packed: [UInt32] = []
-            packed.reserveCapacity(multimodal.positions.count * 3)
-            for position in multimodal.positions {
-                packed.append(UInt32(position.temporal))
-                packed.append(UInt32(position.height))
-                packed.append(UInt32(position.width))
+            if multimodal.positions.isEmpty {
+                // Plain-position families (Gemma): the RoPE timeline is the
+                // ordinary token index, so there is nothing to pack.
+                activeMRoPEPositions = nil
+                activeMRoPESection = nil
+                multimodalPositionBuffer = nil
+            } else {
+                var packed: [UInt32] = []
+                packed.reserveCapacity(multimodal.positions.count * 3)
+                for position in multimodal.positions {
+                    packed.append(UInt32(position.temporal))
+                    packed.append(UInt32(position.height))
+                    packed.append(UInt32(position.width))
+                }
+                guard let buffer = ctx.device.makeBuffer(
+                    bytes: packed,
+                    length: packed.count * MemoryLayout<UInt32>.stride,
+                    options: .storageModeShared) else {
+                    throw ModelError.residentBufferWrapFailed
+                }
+                activeMRoPEPositions = multimodal.positions
+                activeMRoPESection = multimodal.mropeSection
+                multimodalPositionBuffer = buffer
             }
-            guard let buffer = ctx.device.makeBuffer(
-                bytes: packed,
-                length: packed.count * MemoryLayout<UInt32>.stride,
-                options: .storageModeShared) else {
-                throw ModelError.residentBufferWrapFailed
+            if multimodal.visionBlocks.isEmpty {
+                multimodalVisionMask = nil
+            } else {
+                multimodalVisionMask = try makeVisionMask(
+                    blocks: multimodal.visionBlocks, tokenCount: tokens.count)
             }
-            activeMRoPEPositions = multimodal.positions
-            activeMRoPESection = multimodal.mropeSection
-            multimodalPositionBuffer = buffer
         } else {
             activeMRoPEPositions = nil
             activeMRoPESection = nil
             multimodalPositionBuffer = nil
+            multimodalVisionMask = nil
         }
         decodePositionOffset = 0
 
-        let spans = PrefillChunkPlanner.spans(tokenCount: tokens.count,
+        let protectedRanges = (multimodal?.visionBlocks ?? []).map {
+            Int($0.lowerBound)..<Int($0.upperBound)
+        }
+        let spans: [PrefillChunkSpan]
+        if config.chunkChoice == .auto, multimodal == nil {
+            // Phase 1 Auto: the planner picks the chunk against the probed
+            // host tier; balanced spans shape the request. Multimodal keeps
+            // the fixed path below: a protected image span must not be split
+            // or balanced across, and the planner needs the ceiling to
+            // validate it.
+            spans = PrefillChunkPlanner.spans(tokenCount: tokens.count,
                                               startPosition: startPosition,
                                               config: config,
                                               tier: currentPrefillTier)
-        if config.chunkChoice == .auto, let first = spans.first {
-            // The plan line a reader can grep: what Auto chose and why it
-            // could. `chunk` is the size every non-tail span uses; the tail
-            // is at least 40 % of it, so the number is the request's shape.
-            let line = "prefill_plan: auto chunk=\(first.tokenCount)"
-                + " spans=\(spans.count) tier=\(currentPrefillTier.name)"
-                + " baseline=\(config.chunkTokens)\n"
-            FileHandle.standardError.write(Data(line.utf8))
+            if let first = spans.first {
+                let line = "prefill_plan: auto chunk=\(first.tokenCount)"
+                    + " spans=\(spans.count) tier=\(currentPrefillTier.name)"
+                    + " baseline=\(config.chunkTokens)\n"
+                FileHandle.standardError.write(Data(line.utf8))
+            }
+        } else {
+            // Size the scratch to this request, not to the picker's ceiling: a
+            // 40-token prompt should not allocate a 4,096-token arena, and the
+            // span-derived sizing below achieves the same with fewer moving
+            // parts — the first span of a fixed plan is the effective chunk.
+            let effectiveConfig: PrefillRuntimeConfig
+            if multimodal == nil {
+                effectiveConfig = PrefillRuntimeConfig.chunkedClamped(
+                    chunkTokens: max(32, min(config.chunkTokens, max(1, tokens.count))))
+            } else {
+                effectiveConfig = config
+            }
+            if protectedRanges.isEmpty {
+                spans = PrefillChunkPlanner.spans(tokenCount: tokens.count,
+                                                  startPosition: startPosition,
+                                                  chunkTokens: effectiveConfig.chunkTokens)
+            } else {
+                spans = try PrefillChunkPlanner.spans(
+                    tokenCount: tokens.count,
+                    startPosition: startPosition,
+                    chunkTokens: effectiveConfig.chunkTokens,
+                    protectedRanges: protectedRanges)
+            }
         }
+
         // Per-request scratch at the request's actual chunk, not the
         // configured maximum: the layout is sized on the largest span the
         // request will run, which under balanced spans is the first.
@@ -1942,8 +1994,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             try Task.checkCancellation()
             let lower = tokens.index(tokens.startIndex, offsetBy: span.tokenOffset)
             let upper = tokens.index(lower, offsetBy: span.tokenCount)
-            let chunkPositions: ArraySlice<MRoPEPosition>? = multimodal.map {
-                $0.positions[span.tokenOffset..<(span.tokenOffset + span.tokenCount)]
+            let chunkPositions: ArraySlice<MRoPEPosition>? = multimodal.flatMap { input in
+                guard !input.positions.isEmpty else { return nil }
+                return input.positions[
+                    span.tokenOffset..<(span.tokenOffset + span.tokenCount)]
             }
             try await executePrefillChunk(
                 tokens: tokens[lower..<upper],
@@ -1954,7 +2008,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 config: config,
                 writeFinalHead: spanIndex == spans.count - 1,
                 multimodal: multimodal,
-                mropePositions: chunkPositions)
+                mropePositions: chunkPositions,
+                visionMask: multimodalVisionMask)
             onProgress(span.completedCount)
             // The row fingerprints are written by this chunk's command buffers;
             // remember how far they reach so the dump knows how much of the
@@ -1983,30 +2038,87 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                              seed: .logitsWritten)
     }
 
-    private func validateMultimodal(_ input: MultimodalPrefillInput,
-                                    tokenCount: Int) throws {
-        guard cfg.isQwen3_6 || cfg.isQwen3_8 else {
+    func validateMultimodal(_ input: MultimodalPrefillInput,
+                            tokenCount: Int,
+                            chunkTokens: Int) throws {
+        guard cfg.isQwenHybrid || cfg.isGemma4 else {
             throw PrefillError.multimodalUnsupported(
-                "multimodal prefill is implemented for the Qwen 3.6/3.8 families")
+                "multimodal prefill is implemented for the Qwen 3.6/3.8 and Gemma 4 families")
         }
-        guard input.positions.count == tokenCount else {
-            throw PrefillError.multimodalUnsupported(
-                "multimodal positions cover \(input.positions.count) tokens, chunk has \(tokenCount)")
-        }
-        guard input.positions.allSatisfy({
-            $0.temporal >= 0 && $0.height >= 0 && $0.width >= 0
-        }) else {
-            throw PrefillError.multimodalUnsupported(
-                "mRoPE positions must be non-negative")
-        }
-        guard input.mropeSection.count == 3, input.mropeSection.allSatisfy({ $0 > 0 }) else {
-            throw PrefillError.multimodalUnsupported(
-                "mRoPE section must be three positive widths")
-        }
-        let rotaryDim = Int(Double(cfg.fullHeadDim) * cfg.partialRotaryFactor)
-        guard input.mropeSection.reduce(0, +) == rotaryDim / 2 else {
-            throw PrefillError.multimodalUnsupported(
-                "mRoPE section \(input.mropeSection) does not cover \(rotaryDim / 2) pairs")
+        if cfg.isQwenHybrid {
+            guard input.positions.count == tokenCount else {
+                throw PrefillError.multimodalUnsupported(
+                    "multimodal positions cover \(input.positions.count) tokens, chunk has \(tokenCount)")
+            }
+            guard input.positions.allSatisfy({
+                $0.temporal >= 0 && $0.height >= 0 && $0.width >= 0
+            }) else {
+                throw PrefillError.multimodalUnsupported(
+                    "mRoPE positions must be non-negative")
+            }
+            guard input.mropeSection.count == 3,
+                  input.mropeSection.allSatisfy({ $0 > 0 }) else {
+                throw PrefillError.multimodalUnsupported(
+                    "mRoPE section must be three positive widths")
+            }
+            let rotaryDim = Int(Double(cfg.fullHeadDim) * cfg.partialRotaryFactor)
+            guard input.mropeSection.reduce(0, +) == rotaryDim / 2 else {
+                throw PrefillError.multimodalUnsupported(
+                    "mRoPE section \(input.mropeSection) does not cover \(rotaryDim / 2) pairs")
+            }
+            guard input.visionBlocks.isEmpty else {
+                throw PrefillError.multimodalUnsupported(
+                    "image-block masks are Gemma-only")
+            }
+        } else {
+            // Gemma uses plain 1-D positions: an empty timeline is the marker
+            // for that path, and mRoPE sections are never valid here.
+            guard input.mropeSection.isEmpty else {
+                throw PrefillError.multimodalUnsupported(
+                    "Gemma multimodal prefill uses plain positions, not mRoPE")
+            }
+            guard input.positions.isEmpty || input.positions.count == tokenCount else {
+                throw PrefillError.multimodalUnsupported(
+                    "plain positions cover \(input.positions.count) tokens, chunk has \(tokenCount)")
+            }
+            if !input.positions.isEmpty {
+                guard input.positions.allSatisfy({
+                    $0.temporal >= 0 && $0.height >= 0 && $0.width >= 0
+                }) else {
+                    throw PrefillError.multimodalUnsupported(
+                        "plain positions must be non-negative")
+                }
+            }
+            var previousEnd = -1
+            for block in input.visionBlocks {
+                guard !block.isEmpty,
+                      block.lowerBound >= 0,
+                      block.upperBound <= Int32(tokenCount) else {
+                    throw PrefillError.multimodalUnsupported(
+                        "image block \(block) is outside the \(tokenCount)-token prompt")
+                }
+                guard block.count <= chunkTokens else {
+                    throw PrefillError.multimodalUnsupported(
+                        "image block \(block) has \(block.count) tokens, above the "
+                        + "\(chunkTokens)-token prefill chunk; raise the chunk size")
+                }
+                // The kernel extends the visible range to the whole block. That
+                // is only equivalent to HF's (causal OR block) AND window when
+                // the block fits inside the window; the shipped 280-token
+                // images do, with room to spare.
+                if cfg.slidingWindow > 0 {
+                    guard block.count <= cfg.slidingWindow else {
+                        throw PrefillError.multimodalUnsupported(
+                            "image block \(block) is longer than the "
+                            + "\(cfg.slidingWindow)-token sliding window")
+                    }
+                }
+                guard Int(block.lowerBound) >= previousEnd else {
+                    throw PrefillError.multimodalUnsupported(
+                        "image blocks must be sorted and non-overlapping")
+                }
+                previousEnd = Int(block.upperBound)
+            }
         }
         let rowBytes = cfg.hiddenSize * MemoryLayout<Float16>.stride
         guard input.hiddenRowByteOffset >= 0,
@@ -2016,11 +2128,43 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             throw PrefillError.multimodalUnsupported(
                 "image embedding rows exceed the supplied buffer")
         }
+        guard input.hiddenRowPositions.allSatisfy({
+            $0 >= 0 && Int($0) < tokenCount
+        }) else {
+            throw PrefillError.multimodalUnsupported(
+                "image embedding positions are outside the prompt")
+        }
         guard zip(input.hiddenRowPositions, input.hiddenRowPositions.dropFirst())
             .allSatisfy({ $0 < $1 }) else {
             throw PrefillError.multimodalUnsupported(
                 "image embedding positions must be strictly ascending")
         }
+    }
+
+    /// Builds the per-token block bounds the tiled attention kernel reads.
+    /// Text tokens keep `UInt32.max`; each image span points every one of its
+    /// positions at the span's start/end.
+    private func makeVisionMask(blocks: [Range<Int32>],
+                                tokenCount: Int) throws -> PrefillVisionMask {
+        var starts = [UInt32](repeating: UInt32.max, count: tokenCount)
+        var ends = [UInt32](repeating: 0, count: tokenCount)
+        for block in blocks {
+            let lower = Int(block.lowerBound)
+            let upper = Int(block.upperBound)
+            for index in lower..<upper {
+                starts[index] = UInt32(lower)
+                ends[index] = UInt32(upper)
+            }
+        }
+        let bytes = tokenCount * MemoryLayout<UInt32>.stride
+        guard let startsBuffer = ctx.device.makeBuffer(
+                bytes: starts, length: bytes, options: .storageModeShared),
+              let endsBuffer = ctx.device.makeBuffer(
+                bytes: ends, length: bytes, options: .storageModeShared) else {
+            throw ModelError.residentBufferWrapFailed
+        }
+        return PrefillVisionMask(blockStarts: startsBuffer,
+                                 blockEnds: endsBuffer)
     }
 
     @discardableResult
@@ -2048,7 +2192,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                      config: PrefillRuntimeConfig,
                                      writeFinalHead: Bool,
                                      multimodal: MultimodalPrefillInput? = nil,
-                                     mropePositions: ArraySlice<MRoPEPosition>? = nil) async throws {
+                                     mropePositions: ArraySlice<MRoPEPosition>? = nil,
+                                     visionMask: PrefillVisionMask? = nil) async throws {
         guard !tokens.isEmpty else { return }
         guard kv != nil else {
             throw PrefillError.chunkedUnsupported("chunked prefill attention requires FP16 KV")
@@ -2377,7 +2522,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                                   out: scratch.attentionOutput,
                                                   params: params,
                                                   kvRingCapacity: activeRingCapacity,
-                                                  path: prefillAttentionPath)
+                                                  path: prefillAttentionPath,
+                                                  visionMask: isFull ? nil : visionMask)
             } else {
                 throw PrefillError.chunkedUnsupported(
                     "chunked prefill attention requires FP16 KV")
@@ -5288,9 +5434,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                             eps: st.eps)
                     }
                 } else {
-                    // One 2D dispatch over (heads, rows) instead of one per
-                    // row (Phase 2): the kernel derives pos = base + row and
-                    // indexes each row's slices.
+                    // One flattened dispatch over rows·(heads+1) instead of
+                    // one per row (Phase 2): the kernel derives
+                    // pos = base + row and indexes each row's slices. The
+                    // batch is exactly bit-identical (0.0e+00 logit diff).
                     qsaIndexer.encodeQKPost(
                         commandBuffer: cb,
                         qk: scratch.qwen38IdxQKProj,

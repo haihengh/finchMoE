@@ -49,6 +49,40 @@ import Testing
         #expect(result.path == "/repo/scratch/gemma4.finch")
     }
 
+    /// Gemma's vision row lives in `scratch/` like the legacy text target, and
+    /// it wins when both are present; it never displaces a Qwen checkout row.
+    @Test func gemmaVisionCheckoutInstallWinsOverTheLegacyGemmaTarget() {
+        let files: Set<String> = [
+            "/repo/Package.swift",
+            "/repo/Apps/FinchMoEMac",
+            "/repo/scratch/gemma4.finch/manifest.json",
+            "/repo/scratch/gemma4-vision.finch/manifest.json",
+        ]
+        let result = AppModelLocation.resolve(
+            explicitURL: nil,
+            executableURL: URL(fileURLWithPath: "/repo/.build/debug/FinchMoEMac"),
+            currentDirectoryURL: URL(fileURLWithPath: "/elsewhere"),
+            applicationSupportURL: URL(fileURLWithPath: "/support"),
+            fileExists: files.contains)
+        #expect(result.path == "/repo/scratch/gemma4-vision.finch")
+    }
+
+    @Test func gemmaVisionCheckoutInstallLosesToAQwenInstall() {
+        let files: Set<String> = [
+            "/repo/Package.swift",
+            "/repo/Apps/FinchMoEMac",
+            "/repo/scratch/gemma4-vision.finch/manifest.json",
+            "/repo/models/Qwen3.6-35B-A3B-3bit.finch/manifest.json",
+        ]
+        let result = AppModelLocation.resolve(
+            explicitURL: nil,
+            executableURL: URL(fileURLWithPath: "/repo/.build/debug/FinchMoEMac"),
+            currentDirectoryURL: URL(fileURLWithPath: "/elsewhere"),
+            applicationSupportURL: URL(fileURLWithPath: "/support"),
+            fileExists: files.contains)
+        #expect(result.path == "/repo/models/Qwen3.6-35B-A3B-3bit.finch")
+    }
+
     @Test func qwenInstallInMonorepoPackageIsPreferredWhenPresent() {
         let files: Set<String> = [
             "/repo/Package.swift",
@@ -337,7 +371,8 @@ import Testing
     /// The app-side equivalent of the checkout scan must find every row's
     /// install by its own name, so selecting a row and relaunching agree.
     @Test func standaloneAppScanFindsEveryQwenInstall() {
-        for choice in AppModelChoice.allCases where choice != .gemma4 {
+        for choice in AppModelChoice.allCases
+        where choice != .gemma4 && choice != .afm {
             let files: Set<String> = [
                 "/support/finch/\(choice.installName)/manifest.json",
             ]
@@ -469,6 +504,43 @@ import Testing
         ]
         #expect(resolveDocuments(textOnly).path
             == "/documents/finch/Qwen3.6-35B-A3B-3bit.finch")
+
+        // The 4-bit base pair follows the same rule, and the wider vision
+        // install outranks the narrower 3-bit one regardless of order.
+        let fourBitBoth: Set<String> = [
+            "/documents/finch/Qwen3.6-35B-A3B-4bit.finch/manifest.json",
+            "/documents/finch/Qwen3.6-35B-A3B-4bit-vision.finch/manifest.json",
+            "/documents/finch/Qwen3.6-35B-A3B-3bit-vision.finch/manifest.json",
+        ]
+        #expect(resolveDocuments(fourBitBoth).path
+            == "/documents/finch/Qwen3.6-35B-A3B-4bit-vision.finch")
+    }
+
+    /// Gemma's vision row is a superset of the text row, so it wins over a
+    /// text-only Gemma install; a Qwen install still wins the launch scan.
+    @Test func gemmaVisionWinsOverGemmaTextButNotOverQwen() {
+        let gemmaBoth: Set<String> = [
+            "/documents/finch/gemma4.finch/manifest.json",
+            "/documents/finch/gemma4-vision.finch/manifest.json",
+        ]
+        #expect(resolveDocuments(gemmaBoth).path
+            == "/documents/finch/gemma4-vision.finch")
+
+        let withQwen: Set<String> = [
+            "/documents/finch/gemma4-vision.finch/manifest.json",
+            "/documents/finch/Qwen3.6-35B-A3B-3bit.finch/manifest.json",
+        ]
+        #expect(resolveDocuments(withQwen).path
+            == "/documents/finch/Qwen3.6-35B-A3B-3bit.finch")
+
+        // The rowless raw-BF16 3.8 install is still a Qwen install and keeps
+        // priority over Gemma vision.
+        let withRawQwen: Set<String> = [
+            "/documents/finch/gemma4-vision.finch/manifest.json",
+            "/documents/finch/Qwen3.8-Flash-Next-125B.finch/manifest.json",
+        ]
+        #expect(resolveDocuments(withRawQwen).path
+            == "/documents/finch/Qwen3.8-Flash-Next-125B.finch")
     }
 
     @Test func documentsStorageFindsInstallsAndFallsBackToTheDefaultRow() {

@@ -236,9 +236,15 @@ public func runRawCompletion(producer: any LogitProducer,
             throw PrefillError.multimodalUnsupported(
                 "a multimodal prompt cannot resume from a cached text prefix")
         }
-        guard multimodal.positions.count == promptIds.count else {
-            throw PrefillError.multimodalUnsupported(
-                "multimodal positions cover \(multimodal.positions.count) tokens but the prefill covers \(promptIds.count)")
+        // Gemma's plain-position path carries an empty timeline by design:
+        // token `i` uses position `i`, and the producer validates the image
+        // blocks against the prompt. Qwen's mRoPE timeline must still name
+        // every prompt token here, before any prefill work is submitted.
+        if !multimodal.usesPlainPositions {
+            guard multimodal.positions.count == promptIds.count else {
+                throw PrefillError.multimodalUnsupported(
+                    "multimodal positions cover \(multimodal.positions.count) tokens but the prefill covers \(promptIds.count)")
+            }
         }
     }
     let computedPrefillTokens = promptIds.count - cachedPromptTokens

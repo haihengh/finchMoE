@@ -10,13 +10,35 @@ import FinchMoE
         #expect(options.expertCachePolicy == .lfu)
         #expect(options.prefillEnabled)
         #expect(options.prefillChunkTokens == 1024)
+        #expect(!options.prefillAuto)
         #expect(options.rdadvisePolicy == .off)
         #expect(options.modelVerification == .automatic)
+        #expect(options.pleCacheRows == AppModelMemoryBudget.pleCacheRows())
+        #expect(options.prefillRing == AppModelMemoryBudget.prefillRing())
 
         let runtime = try options.resolvedRuntimeConfiguration(forceLogitsHead: false)
-        #expect(runtime == .production)
+        // `.production` carries the engine's 65,536-row default; a jetsam
+        // host deliberately gets a smaller budget-derived cache, so compare
+        // against production plus this device's row count rather than the
+        // constant. The ring is device-derived the same way.
+        #expect(runtime == RuntimeConfiguration(
+            pleCacheRows: AppModelMemoryBudget.pleCacheRows(),
+            prefillRing: AppModelMemoryBudget.prefillRing()))
         #expect(options.resultSummary ==
             "Cache 16 LFU, prefill 1024, FP16 KV, RDADVISE off, auto verification")
+    }
+
+    @Test func autoPrefillMapsToThePlannerConfig() throws {
+        let options = AppRuntimeOptions(prefillChunkTokens: 2048, prefillAuto: true)
+        #expect(options.prefillConfig.chunkTokens == 2048)
+        #expect(options.prefillConfig.chunkChoice == .auto)
+
+        let off = AppRuntimeOptions(prefillEnabled: false, prefillAuto: true)
+        #expect(off.prefillConfig.mode == .off)
+
+        let fixed = AppRuntimeOptions(prefillChunkTokens: 512)
+        #expect(fixed.prefillConfig.chunkChoice == .fixed)
+        #expect(fixed.prefillConfig.chunkTokens == 512)
     }
 
     @Test func prefillChunkDefaultIsOfferedByThePicker() {
@@ -29,6 +51,33 @@ import FinchMoE
             .contains(AppRuntimeOptions.defaultPrefillChunkTokens))
         #expect(AppRuntimeOptions().prefillChunkTokens
             == AppRuntimeOptions.defaultPrefillChunkTokens)
+    }
+
+    @Test func prefillChunkCapTracksMemoryAndJetsam() {
+        let architecture = ArchConfig.qwen3_8_flashNext_125B
+        #expect(AppRuntimeOptions.maximumPrefillChunkTokens(
+            for: architecture,
+            physicalMemory: UInt64(36) * 1_073_741_824,
+            underJetsam: false) == 4096)
+        #expect(AppRuntimeOptions.maximumPrefillChunkTokens(
+            for: architecture,
+            physicalMemory: UInt64(16) * 1_073_741_824,
+            underJetsam: false) == 2048)
+        #expect(AppRuntimeOptions.maximumPrefillChunkTokens(
+            for: architecture,
+            physicalMemory: UInt64(8) * 1_073_741_824,
+            underJetsam: false) == 1024)
+        // A jetsam-managed device never starts at the desktop ceiling; the
+        // 3.8-vision cap may lower it further to 128.
+        #expect(AppRuntimeOptions.maximumPrefillChunkTokens(
+            for: architecture,
+            physicalMemory: UInt64(36) * 1_073_741_824,
+            underJetsam: true) == 1024)
+        // Gemma's sliding-window KV cache keeps the existing 1,024 chunk.
+        #expect(AppRuntimeOptions.maximumPrefillChunkTokens(
+            for: .gemma4_26B_A4B,
+            physicalMemory: UInt64(36) * 1_073_741_824,
+            underJetsam: false) == 1024)
     }
 
     @Test func persistedSettingsCarryTheCacheChoices() {
@@ -111,6 +160,35 @@ import FinchMoE
         }
     }
 
+    @Test func residentExpertCacheIsOfferedOnlyWhereItFits() throws {
+        let gib = UInt64(1) << 30
+        let qwen4 = ArchConfig.qwen4_35B_A3B
+        // 256 slots × 40 layers × 1.69 MiB ≈ 17 GB: a ≥48 GiB Mac running a
+        // 256-expert family (36 GiB swaps; the memguard soak). Not on phones,
+        // not on the 125B's wider stride.
+        #expect(AppRuntimeOptions.maximumExpertCacheSlots(
+            for: qwen4, physicalMemory: 64 * gib, underJetsam: false) == 256)
+        #expect(AppRuntimeOptions.maximumExpertCacheSlots(
+            for: qwen4, physicalMemory: 36 * gib, underJetsam: false) == 32)
+        #expect(AppRuntimeOptions.maximumExpertCacheSlots(
+            for: qwen4, physicalMemory: 16 * gib, underJetsam: false) == 32)
+        #expect(AppRuntimeOptions.maximumExpertCacheSlots(
+            for: qwen4, physicalMemory: 64 * gib, underJetsam: true) == 32)
+        #expect(AppRuntimeOptions.maximumExpertCacheSlots(
+            for: .qwen3_8_flashNext_125B,
+            physicalMemory: 64 * gib, underJetsam: false) == 32)
+        let offered = AppRuntimeOptions.offeredExpertCacheSlots(
+            for: qwen4, physicalMemory: 64 * gib, underJetsam: false)
+        #expect(offered.contains(256))
+        // 64/128 thrash below the per-layer table size; not offered.
+        #expect(!offered.contains(64))
+        #expect(!offered.contains(128))
+        #expect(!AppRuntimeOptions.offeredExpertCacheSlots(
+            for: qwen4, physicalMemory: 36 * gib, underJetsam: false)
+            .contains(256))
+        #expect(AppRuntimeOptions.slotsLabel(for: 256).contains("17 GB"))
+    }
+
     @Test func runtimeAndTrustChoicesAreExplicit() throws {
         let options = AppRuntimeOptions(
             expertCacheSlots: 32,
@@ -125,6 +203,29 @@ import FinchMoE
         #expect(runtime.rdadvisePolicy == .adaptive)
         #expect(runtime.headPath == .logits)
         #expect(options.modelVerification.runtimeValue == .sizeCheckTrustedReceipt)
+    }
+
+    @Test func pleCacheRowsFlowIntoTheRuntimeConfiguration() throws {
+        // The engine builds the row cache with its PLE host from this value,
+        // so the option must reach the runtime configuration verbatim — and
+        // 0 must survive as the documented "disable" rather than being
+        // replaced by a default.
+        for rows in [0, 16_384, 65_536] {
+            let runtime = try AppRuntimeOptions(pleCacheRows: rows)
+                .resolvedRuntimeConfiguration(forceLogitsHead: false)
+            #expect(runtime.pleCacheRows == rows)
+        }
+        #expect(throws: AppInferenceError.self) {
+            try AppRuntimeOptions(pleCacheRows: -1).validate()
+        }
+    }
+
+    @Test func prefillRingReachesTheRuntimeConfiguration() throws {
+        for enabled in [false, true] {
+            let runtime = try AppRuntimeOptions(prefillRing: enabled)
+                .resolvedRuntimeConfiguration(forceLogitsHead: false)
+            #expect(runtime.prefillRing == enabled)
+        }
     }
 
     @Test func validationRejectsValuesOutsideClosedSets() {
@@ -150,6 +251,9 @@ import FinchMoE
         value = base; value.modelVerification = .trustedInstall; variants.append(value)
         value = base; value.prefillEnabled = false; variants.append(value)
         value = base; value.prefillChunkTokens = 512; variants.append(value)
+        value = base
+        value.pleCacheRows = AppModelMemoryBudget.pleCacheRows() / 2
+        variants.append(value)
 
         for variant in variants {
             #expect(AppLoadedRuntimeKey(

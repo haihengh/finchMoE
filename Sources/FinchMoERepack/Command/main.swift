@@ -4,6 +4,7 @@ import FinchMoERepackCore
 private let usage = """
 Usage:
   FinchMoERepack --output <model.finch> [--overwrite] [--resume]
+                 [--include-vision]
   FinchMoERepack --input-snapshot <dir> --output <model.finch> [--overwrite]
                  [--routed-expert-bits 2|3|4] [--include-vision]
   FinchMoERepack --download-finch <owner/name> --output <model.finch>
@@ -14,9 +15,11 @@ Usage:
 
 Without --input-snapshot, the installer streams the supported Gemma 4
 checkpoint from Hugging Face and repackages it without materializing the
-source checkpoint on disk. Set HF_TOKEN only if Hugging Face requests
-authentication. A cancelled or interrupted download can be continued with
---resume or removed with --discard-partial.
+source checkpoint on disk. --include-vision also copies the checkpoint's BF16
+vision tower (and its 4-bit projected embedder) into vision/vision.safetensors
+with the config sidecars the vision runtime reads. Set HF_TOKEN only if Hugging
+Face requests authentication. A cancelled or interrupted download can be
+continued with --resume or removed with --discard-partial.
 
 With --input-snapshot, the installer quantizes a LOCAL bf16 Qwen 3.6 35B-A3B
 or Qwen 3.8 Flash-Next safetensors snapshot (affine, group 64) into the
@@ -24,9 +27,9 @@ or Qwen 3.8 Flash-Next safetensors snapshot (affine, group 64) into the
 (default), 3 (24-bit triplets, ~25% smaller expert blobs; the runtime
 decodes both, and the manifest records which) or 2 (PLE two-bit).
 --include-vision also copies the checkpoint's BF16 vision tower into
-vision/vision.safetensors with its config sidecars; the current engine runs
-such an install text-only, and the extra files are declared in the manifest
-and verified like any other. An interrupted run of either kind can be continued with
+vision/vision.safetensors with its config sidecars; the extra files are
+declared in the manifest and verified like any other. An interrupted run of
+either kind can be continued with
 --resume, which reuses the output files the partial directory's journal
 records as complete and rewrites the rest; a partial whose journal is missing
 or describes a different source is refused rather than guessed at.
@@ -171,9 +174,10 @@ private struct Arguments {
                 throw ParseError.invalidMode(
                     "--routed-expert-bits requires --input-snapshot")
             }
-            guard !parsed.includeVision || parsed.inputSnapshot != nil else {
+            guard !parsed.includeVision || parsed.inputSnapshot != nil
+                    || parsed.downloadFinch == nil else {
                 throw ParseError.invalidMode(
-                    "--include-vision requires --input-snapshot")
+                    "--include-vision applies to --input-snapshot or the default Gemma source, not --download-finch")
             }
         }
         return parsed
@@ -371,7 +375,8 @@ private func run(_ values: [String]) async -> Int32 {
         outputDirectory: URL(fileURLWithPath: output),
         overwrite: arguments.overwrite,
         token: ProcessInfo.processInfo.environment["HF_TOKEN"],
-        resume: arguments.resume)
+        resume: arguments.resume,
+        includeVision: arguments.includeVision)
     do {
         let result = try await RemoteStreamingRepacker(options: options).run()
         print("Installed \(SupportedModelSource.displayName)")
